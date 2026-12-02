@@ -389,5 +389,7 @@ let (mut solver, map): (Solver, _) = model.lower()
 - `reason_eager(bool)`: Eagerly compute explanation clauses for all literals propagated at the conflict level.
   This improves explanations but adds memory overhead.
 
+By default, `inprocessing`, `probing`, `subsumption`, `variable_elimination`, and `vivification` are enabled, and the other options are disabled.
+
 These options trade off between problem size reduction (fewer variables/clauses means faster search) and preprocessing time.
 For time-critical applications, you may want to disable expensive techniques or reduce preprocessing rounds.

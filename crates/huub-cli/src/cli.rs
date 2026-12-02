@@ -39,7 +39,7 @@ const CLI_SECTION_SEARCH: &str = "Search Options";
 /// Default value for the `--cadical-conditioning` flag.
 const DEFAULT_CONDITIONING: bool = false;
 /// Default value for the `--cadical-inprocessing` flag.
-const DEFAULT_INPROCESSING: bool = false;
+const DEFAULT_INPROCESSING: bool = true;
 /// Default value for the `--int-eager-limit` flag.
 const DEFAULT_INT_EAGER_LIMIT: usize = 255;
 /// Default value for the `--cadical-preprocessing` flag.
@@ -47,7 +47,7 @@ const DEFAULT_PREPROCESSING: usize = 0;
 /// Default value for the `--cadical-preprocessing-light` flag.
 const DEFAULT_PREPROCESSING_LIGHT: bool = false;
 /// Default value for the `--cadical-probing` flag.
-const DEFAULT_PROBING: bool = false;
+const DEFAULT_PROBING: bool = true;
 /// Default value for the `--cadical-reason-eager` flag.
 const DEFAULT_REASON_EAGER: bool = false;
 /// Default value for the `--cadical-reduce-interval` flag.
@@ -55,11 +55,11 @@ const DEFAULT_REDUCE_INTERVAL: usize = 100;
 /// Default value for the `--restart` flag.
 const DEFAULT_RESTART: bool = false;
 /// Default value for the `--cadical-subsumption` flag.
-const DEFAULT_SUBSUMPTION: bool = false;
+const DEFAULT_SUBSUMPTION: bool = true;
 /// Default value for the `--cadical-variable-elimination` flag.
-const DEFAULT_VARIABLE_ELIMINATION: bool = false;
+const DEFAULT_VARIABLE_ELIMINATION: bool = true;
 /// Default value for the `--cadical-vivify` flag.
-const DEFAULT_VIVIFICATION: bool = false;
+const DEFAULT_VIVIFICATION: bool = true;
 
 /// CaDiCaL-specific solver options.
 ///

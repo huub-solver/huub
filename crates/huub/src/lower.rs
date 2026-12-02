@@ -551,7 +551,7 @@ impl Lowerer {
 	pub const DEFAULT_CONDITIONING: bool = false;
 	/// The default value when [`inprocessing`](Lowerer::inprocessing) is not
 	/// explicitly set.
-	pub const DEFAULT_INPROCESSING: bool = false;
+	pub const DEFAULT_INPROCESSING: bool = true;
 	/// The default value when [`int_eager_limit`](Lowerer::int_eager_limit) is
 	/// not explicitly set.
 	pub const DEFAULT_INT_EAGER_LIMIT: usize = 255;
@@ -564,7 +564,7 @@ impl Lowerer {
 	pub const DEFAULT_PREPROCESSING_LIGHT: bool = false;
 	/// The default value when [`probing`](Lowerer::probing) is not explicitly
 	/// set.
-	pub const DEFAULT_PROBING: bool = false;
+	pub const DEFAULT_PROBING: bool = true;
 	/// The default value when [`reason_eager`](Lowerer::reason_eager) is not
 	/// explicitly set.
 	pub const DEFAULT_REASON_EAGER: bool = false;
@@ -579,14 +579,14 @@ impl Lowerer {
 	pub const DEFAULT_RESTART: bool = false;
 	/// The default value when [`subsumption`](Lowerer::subsumption) is not
 	/// explicitly set.
-	pub const DEFAULT_SUBSUMPTION: bool = false;
+	pub const DEFAULT_SUBSUMPTION: bool = true;
 	/// The default value when
 	/// [`variable_elimination`](Lowerer::variable_elimination) is not
 	/// explicitly set.
-	pub const DEFAULT_VARIABLE_ELIMINATION: bool = false;
+	pub const DEFAULT_VARIABLE_ELIMINATION: bool = true;
 	/// The default value when [`vivification`](Lowerer::vivification) is not
 	/// explicitly set.
-	pub const DEFAULT_VIVIFICATION: bool = false;
+	pub const DEFAULT_VIVIFICATION: bool = true;
 }
 
 impl<State: lowerer::State> Lowerer<&mut Model, State> {
@@ -756,6 +756,10 @@ impl LowererComplete<&mut Model> {
 			r.set_option("reduceopt", reduce_type as i32);
 			r.set_option("subsume", subsumption as i32);
 			r.set_option("vivify", vivification as i32);
+			// Only vivify learned clauses: vivification of irredundant clauses
+			// can delete the clauses that define equality literals, on which
+			// explanations rely.
+			r.set_option("vivifyirred", 0);
 
 			// Set the solver options for search configurations
 			// Enable restart if the config is set to true or if there are no
