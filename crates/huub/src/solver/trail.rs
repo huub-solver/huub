@@ -153,6 +153,26 @@ impl Trail {
 		// return to the root level, lit is a persistent literal
 	}
 
+	/// Restore the state of all values to the root level, at which no search
+	/// decision is in effect.
+	///
+	/// The changes of the later levels are kept, so that they are redone by
+	/// [`Self::reset_to_trail_head`] or by a notification of the SAT solver.
+	pub(crate) fn goto_root(&mut self) {
+		let Some(root) = self.prev_len.first().map(|mark| mark.trail) else {
+			// The root level is the current level.
+			self.reset_to_trail_head();
+			return;
+		};
+		while self.pos > root {
+			self.undo::<true>();
+		}
+		while self.pos < root {
+			self.redo();
+		}
+		debug_assert_eq!(self.pos, root);
+	}
+
 	/// Grow the storage for the state of Boolean variables to include enough
 	/// space for `var`.
 	pub(crate) fn grow_to_boolvar(&mut self, var: RawVar) {
@@ -436,6 +456,56 @@ mod tests {
 		helpers::bytes::Bytes,
 		solver::trail::{Trail, TrailEvent},
 	};
+
+	/// [`Trail::goto_root`] shows the values of the root level, and keeps the
+	/// later changes so that they can be redone and backtracked.
+	#[test]
+	fn test_goto_root() {
+		let mut slv = Cadical::default();
+		let mut trail = Trail::default();
+		let lits = slv.new_var_range(2);
+		trail.grow_to_boolvar(lits.end());
+		let (a, b) = (lits.start(), lits.end());
+		let x = trail.track(1);
+
+		// Without a decision level, the root is the head of the trail.
+		let _ = trail.set_trailed(x, 2);
+		let _ = trail.assign_lit(a.into());
+		trail.goto_root();
+		assert_eq!(trail.trailed(x), 2);
+		assert_eq!(trail.sat_value(a), Some(true));
+
+		trail.notify_new_decision_level();
+		let _ = trail.set_trailed(x, 3);
+		let _ = trail.assign_lit(b.into());
+		trail.notify_new_decision_level();
+		let _ = trail.set_trailed(x, 4);
+
+		trail.goto_root();
+		assert_eq!(trail.decision_level(), 2);
+		assert_eq!(trail.trailed(x), 2);
+		assert_eq!(trail.sat_value(a), Some(true));
+		assert_eq!(trail.sat_value(b), None);
+		// A second call changes nothing.
+		trail.goto_root();
+		assert_eq!(trail.trailed(x), 2);
+
+		trail.reset_to_trail_head();
+		assert_eq!(trail.trailed(x), 4);
+		assert_eq!(trail.sat_value(b), Some(true));
+
+		// A backtrack from the root state redoes the changes of the kept
+		// levels.
+		trail.goto_root();
+		trail.notify_backtrack(1);
+		assert_eq!(trail.trailed(x), 3);
+		assert_eq!(trail.sat_value(b), Some(true));
+		trail.goto_root();
+		trail.notify_backtrack(0);
+		assert_eq!(trail.decision_level(), 0);
+		assert_eq!(trail.trailed(x), 2);
+		assert_eq!(trail.sat_value(b), None);
+	}
 
 	#[test]
 	fn test_trail_event() {

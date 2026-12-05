@@ -31,7 +31,7 @@ use crate::{
 	model::{
 		Model,
 		deserialize::{AnyView, Branching, Goal},
-		expressions::linear::IntLinearExp,
+		expressions::linear::{IntLinearExp, LinearTerm},
 		view::{View, boolean::BoolView},
 	},
 	solver::{
@@ -313,7 +313,17 @@ pub struct FlatZincModelMeta {
 	/// Optional branching annotation extracted from the instance.
 	pub branching: Option<Branching>,
 	/// Optional optimization goal extracted from the instance.
-	pub goal: Option<Goal<View<IntVal>>>,
+	///
+	/// The objective is the linear expression that defines the objective
+	/// variable of the instance, if the instance contains such a definition.
+	/// Otherwise, it is the objective variable itself.
+	pub goal: Option<Goal<IntLinearExp>>,
+	/// The objective of [`Self::goal`] as the objective variable of the
+	/// instance.
+	///
+	/// The polarity of the decisions is derived from this variable, which
+	/// keeps the search independent of the form of [`Self::goal`].
+	pub(crate) goal_view: Option<Goal<View<IntVal>>>,
 	/// Boolean assumptions collected from `huub_assume` constraints.
 	///
 	/// Each entry pairs a human-readable label (the FlatZinc identifier of the
@@ -333,7 +343,9 @@ pub struct FlatZincSolverMeta {
 	/// Statistics gathered during FlatZinc extraction.
 	pub stats: FlatZincStatistics,
 	/// Optional optimization goal extracted from the instance.
-	pub goal: Option<Goal<solver::View<IntVal>>>,
+	///
+	/// See [`FlatZincModelMeta::goal`] for the form of the objective.
+	pub goal: Option<Goal<IntLinearExp<solver::View<IntVal>>>>,
 	/// Boolean assumptions collected from `huub_assume` constraints, lowered
 	/// to solver-level Boolean views.
 	///
@@ -1202,13 +1214,25 @@ impl<'a> FznModelBuilder<'a> {
 		})
 	}
 
-	/// Create branching specification according to the search annotations in
-	/// the FlatZinc instance
-	pub(crate) fn extract_goal(&mut self) -> Result<Option<Goal<View<IntVal>>>, FlatZincError> {
-		Ok(match &self.fzn.solve.method {
+	/// Extract the optimization goal of the FlatZinc instance, if any.
+	///
+	/// The goal is returned in two forms: with the objective as a linear
+	/// expression, and with the objective as the objective variable of the
+	/// instance.
+	pub(crate) fn extract_goal(
+		&mut self,
+	) -> Result<Option<(Goal<IntLinearExp>, Goal<View<IntVal>>)>, FlatZincError> {
+		let fzn = self.fzn;
+		Ok(match &fzn.solve.method {
 			flatzinc_serde::Method::Satisfy => None,
-			flatzinc_serde::Method::Minimize(lit) => Some(Goal::Minimize(self.lit_int(lit)?)),
-			flatzinc_serde::Method::Maximize(lit) => Some(Goal::Maximize(self.lit_int(lit)?)),
+			flatzinc_serde::Method::Minimize(lit) => Some((
+				Goal::Minimize(self.objective_exp(lit)?),
+				Goal::Minimize(self.lit_int(lit)?),
+			)),
+			flatzinc_serde::Method::Maximize(lit) => Some((
+				Goal::Maximize(self.objective_exp(lit)?),
+				Goal::Maximize(self.lit_int(lit)?),
+			)),
 		})
 	}
 
@@ -1433,7 +1457,7 @@ impl<'a> FznModelBuilder<'a> {
 	/// Finalize the builder and return the model
 	pub(crate) fn finalize(mut self) -> Result<(Model, FlatZincModelMeta), FlatZincError> {
 		let branching = self.extract_branchings()?;
-		let goal = self.extract_goal()?;
+		let (goal, goal_view) = self.extract_goal()?.unzip();
 		Ok((
 			self.prb,
 			FlatZincModelMeta {
@@ -1441,6 +1465,7 @@ impl<'a> FznModelBuilder<'a> {
 				stats: self.stats,
 				branching,
 				goal,
+				goal_view,
 				assumptions: self.assumptions,
 			},
 		))
@@ -1572,6 +1597,74 @@ impl<'a> FznModelBuilder<'a> {
 			stats: FlatZincStatistics::default(),
 			assumptions: Vec::new(),
 		}
+	}
+
+	/// Find the linear expression that is equal to the objective `obj`.
+	///
+	/// If an `int_lin_eq` constraint defines the objective variable with a
+	/// coefficient of `1` or `-1`, then the result is the sum of the other
+	/// terms of that constraint. The constraint itself is posted like all other
+	/// constraints, so the objective variable and the expression always take
+	/// the same value. Otherwise, the result is the objective itself.
+	fn objective_exp(&mut self, obj: &Literal<FznIdent>) -> Result<IntLinearExp, FlatZincError> {
+		let obj_view = self.lit_int(obj)?;
+		let Literal::Variable(obj_var) = obj else {
+			return Ok(obj_view.into());
+		};
+		let fzn = self.fzn;
+		let Some(con) = fzn.constraints.iter().find(|c| {
+			matches!(
+				c.id,
+				FznIdent::Known(KnownIdent::Constraint(ConstraintIdent::IntLinEq))
+			) && matches!(&c.defines, Some(NamedRef::Variable(v)) if v.name == obj_var.name)
+		}) else {
+			return Ok(obj_view.into());
+		};
+		let [coeffs, vars, rhs] = con.args.as_slice() else {
+			return Ok(obj_view.into());
+		};
+		let coeffs = self.arg_array(coeffs)?;
+		let vars = self.arg_array(vars)?;
+		let rhs = self.arg_par_int(rhs)?;
+		if coeffs.len() != vars.len() {
+			return Ok(obj_view.into());
+		}
+
+		// The constraint is `sign * obj + sum(c_i * x_i) = rhs` with `sign` in
+		// `{1, -1}`, hence `obj = sign * rhs + sum(-sign * c_i * x_i)`.
+		let mut sign = None;
+		let mut others = Vec::with_capacity(vars.len());
+		for (c, x) in coeffs.iter().zip(vars) {
+			let c = self.par_int(c)?;
+			if matches!(x, Literal::Variable(v) if v.name == obj_var.name) {
+				if sign.is_some() || (c != 1 && c != -1) {
+					return Ok(obj_view.into());
+				}
+				sign = Some(c);
+			} else {
+				others.push((c, self.lit_int(x)?));
+			}
+		}
+		let Some(sign) = sign else {
+			return Ok(obj_view.into());
+		};
+
+		// Any coefficient that does not fit an `IntVal` makes the definition
+		// unusable.
+		let exp = (|| {
+			let mut exp = IntLinearExp::from(sign.checked_mul(rhs)?);
+			for (c, x) in others {
+				let (base, scale, offset) = x.into_term();
+				let mult = c.checked_mul(-sign)?;
+				exp.offset = exp.offset.checked_add(offset.checked_mul(mult)?)?;
+				if let Some(base) = base {
+					let entry = exp.terms.entry(base).or_default();
+					*entry = entry.checked_add(scale.checked_mul(mult)?)?;
+				}
+			}
+			Some(exp)
+		})();
+		Ok(exp.unwrap_or_else(|| obj_view.into()))
 	}
 
 	/// Extract a Boolean parameter from a [`Literal`] in a [`FlatZinc`]
@@ -2455,8 +2548,18 @@ impl Display for KnownIdent {
 
 #[cfg(test)]
 mod tests {
-	use crate::model::deserialize::flatzinc::{
-		AnnotationIdent, ConstraintIdent, FznIdent, KnownIdent,
+	use std::sync::Arc;
+
+	use flatzinc_serde::{
+		Argument, Constraint, FlatZinc, Literal, Method, NamedRef, SolveObjective, Type, Variable,
+	};
+
+	use crate::model::{
+		deserialize::{
+			AnyView, Goal,
+			flatzinc::{AnnotationIdent, ConstraintIdent, FznIdent, HuubFlatZinc, KnownIdent},
+		},
+		expressions::IntLinearExp,
 	};
 
 	/// An annotation that [`AnnotationIdent::as_str`] renders but
@@ -2574,6 +2677,63 @@ mod tests {
 		assert_eq!(known.to_string(), "int_div");
 		let unknown = FznIdent::from("not_a_known_identifier");
 		assert_eq!(unknown.to_string(), "not_a_known_identifier");
+	}
+
+	/// The goal is the linear definition of the objective variable, while the
+	/// polarity of the decisions is still seeded from the objective variable
+	/// itself. This keeps the default search independent of the form of the
+	/// goal.
+	#[test]
+	fn goal_view_is_objective_variable() {
+		let int = |name: &str, defined| {
+			Arc::new(Variable::<FznIdent> {
+				name: name.into(),
+				ty: Type::Int(Some((0..=5).into())),
+				ann: Vec::new(),
+				defined,
+				introduced: false,
+			})
+		};
+		let (x, y, obj) = (int("x", false), int("y", false), int("obj", true));
+		let fzn = FlatZinc::<FznIdent> {
+			variables: vec![Arc::clone(&x), Arc::clone(&y), Arc::clone(&obj)],
+			arrays: Vec::new(),
+			constraints: vec![Constraint {
+				id: FznIdent::from("int_lin_eq"),
+				args: vec![
+					Argument::Array(vec![Literal::Int(2), Literal::Int(1), Literal::Int(-1)]),
+					Argument::Array(vec![
+						Literal::Variable(Arc::clone(&x)),
+						Literal::Variable(Arc::clone(&y)),
+						Literal::Variable(Arc::clone(&obj)),
+					]),
+					Argument::Literal(Literal::Int(-3)),
+				],
+				defines: Some(NamedRef::Variable(Arc::clone(&obj))),
+				ann: Vec::new(),
+			}],
+			output: Vec::new(),
+			solve: SolveObjective {
+				method: Method::Minimize(Literal::Variable(Arc::clone(&obj))),
+				ann: Vec::new(),
+			},
+			version: String::new(),
+		};
+
+		let (_, meta) = fzn.lower().to_model().unwrap();
+		let view = |name: &str| {
+			let (_, view) = meta.names.iter().find(|(key, _)| key.name == name).unwrap();
+			match view {
+				AnyView::Int(view) => *view,
+				AnyView::Bool(_) => panic!("`{name}` is not an integer"),
+			}
+		};
+		let (x, y, obj) = (view("x"), view("y"), view("obj"));
+		assert_eq!(
+			meta.goal,
+			Some(Goal::Minimize(IntLinearExp::from(x) * 2 + y + 3))
+		);
+		assert_eq!(meta.goal_view, Some(Goal::Minimize(obj)));
 	}
 
 	#[test]

@@ -1,6 +1,7 @@
 //! Types and methods used to build integer linear constraints.
 
 use std::{
+	hash::Hash,
 	iter::Sum,
 	mem,
 	ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
@@ -14,6 +15,7 @@ use crate::{
 		View,
 		view::{boolean::BoolView, integer::IntView},
 	},
+	solver,
 };
 
 /// Representation of a comparison operator.
@@ -32,33 +34,67 @@ pub(crate) enum Comparator {
 	NotEqual,
 }
 
-/// Object to help with the creation of integer linear constraints.
+/// Object that represents a sum of (linear transformations of) integer
+/// decision variables and a constant.
 ///
 /// This object is generally created when [`View<IntVal>`] objects are added
 /// together. Using the [`Model::linear`](crate::model::Model::linear) method,
 /// these expressions can be used to create
 /// [`IntLinear`](crate::constraints::int_linear::IntLinear) constraints and add
-/// them to the [`Model`](crate::model::Model) .
+/// them to the [`Model`](crate::model::Model).
+///
+/// The expression is generic over the view type `V` of its terms. The default
+/// is the view of the [`Model`](crate::model::Model) layer. An expression over
+/// [`solver::View<IntVal>`] describes a linear objective for
+/// [`Solver::solve`](crate::solver::Solver::solve).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IntLinearExp {
+pub struct IntLinearExp<V = View<IntVal>>
+where
+	V: LinearTerm,
+{
 	/// The (linear transformation of) integer decision variables that are added
 	/// together.
-	pub(crate) terms: FxHashMap<View<IntVal>, IntVal>,
+	pub(crate) terms: FxHashMap<V, IntVal>,
 	/// Additional constant offset to add to the linear expression.
 	pub(crate) offset: IntVal,
 }
 
-impl Add<IntLinearExp> for IntLinearExp {
-	type Output = IntLinearExp;
+/// An integer view type that can be a term of an [`IntLinearExp`].
+///
+/// This trait is sealed: it is implemented only for the integer views of the
+/// model and solver layers.
+pub trait LinearTerm: Copy + Eq + Hash + private::Sealed {
+	/// Split the view into its underlying unscaled view (if it is not
+	/// constant), the scale applied to it, and the constant offset.
+	///
+	/// The underlying view is normalized, so that two views of the same
+	/// decision variable give the same underlying view.
+	#[doc(hidden)]
+	fn into_term(self) -> (Option<Self>, IntVal, IntVal);
+}
 
-	fn add(mut self, rhs: IntLinearExp) -> Self::Output {
+impl<V: LinearTerm> IntLinearExp<V> {
+	/// Add `mult` times the given view to the expression.
+	pub(crate) fn add_scaled(&mut self, view: V, mult: IntVal) {
+		let (base, scale, offset) = view.into_term();
+		if let Some(base) = base {
+			*self.terms.entry(base).or_default() += scale * mult;
+		}
+		self.offset += offset * mult;
+	}
+}
+
+impl<V: LinearTerm> Add<IntLinearExp<V>> for IntLinearExp<V> {
+	type Output = IntLinearExp<V>;
+
+	fn add(mut self, rhs: IntLinearExp<V>) -> Self::Output {
 		self += rhs;
 		self
 	}
 }
 
-impl Add<IntVal> for IntLinearExp {
-	type Output = IntLinearExp;
+impl<V: LinearTerm> Add<IntVal> for IntLinearExp<V> {
+	type Output = IntLinearExp<V>;
 
 	fn add(mut self, rhs: IntVal) -> Self::Output {
 		self += rhs;
@@ -66,10 +102,10 @@ impl Add<IntVal> for IntLinearExp {
 	}
 }
 
-impl Add<View<IntVal>> for IntLinearExp {
-	type Output = IntLinearExp;
+impl<V: LinearTerm> Add<V> for IntLinearExp<V> {
+	type Output = IntLinearExp<V>;
 
-	fn add(mut self, rhs: View<IntVal>) -> Self::Output {
+	fn add(mut self, rhs: V) -> Self::Output {
 		self += rhs;
 		self
 	}
@@ -84,8 +120,8 @@ impl Add<View<bool>> for IntLinearExp {
 	}
 }
 
-impl AddAssign<IntLinearExp> for IntLinearExp {
-	fn add_assign(&mut self, mut rhs: IntLinearExp) {
+impl<V: LinearTerm> AddAssign<IntLinearExp<V>> for IntLinearExp<V> {
+	fn add_assign(&mut self, mut rhs: IntLinearExp<V>) {
 		if rhs.terms.len() > self.terms.len() {
 			mem::swap(&mut self.terms, &mut rhs.terms);
 		}
@@ -96,42 +132,15 @@ impl AddAssign<IntLinearExp> for IntLinearExp {
 	}
 }
 
-impl AddAssign<IntVal> for IntLinearExp {
+impl<V: LinearTerm> AddAssign<IntVal> for IntLinearExp<V> {
 	fn add_assign(&mut self, rhs: IntVal) {
 		self.offset += rhs;
 	}
 }
 
-impl AddAssign<View<IntVal>> for IntLinearExp {
-	fn add_assign(&mut self, rhs: View<IntVal>) {
-		match rhs.0 {
-			IntView::Const(c) => self.offset += c,
-			IntView::Linear(lin) => {
-				let var_only: View<IntVal> = lin.var.into();
-				let entry = self.terms.entry(var_only).or_default();
-				*entry += lin.scale.get();
-				self.offset += lin.offset;
-			}
-			IntView::Bool(lin) => {
-				if let BoolView::Const(c) = lin.var.0 {
-					self.offset += lin.transform_val(c as i64);
-				} else {
-					let (mut var, mut scale, mut offset) = (lin.var, lin.scale.get(), lin.offset);
-					if matches!(var.0, BoolView::Decision(v) if v.is_negated())
-						|| matches!(
-							var.0,
-							BoolView::IntNotEq(_, _) | BoolView::IntGreaterEq(_, _)
-						) {
-						var = !var;
-						offset += scale;
-						scale = -scale;
-					}
-					let entry = self.terms.entry(var.into()).or_default();
-					*entry += scale;
-					self.offset += offset;
-				}
-			}
-		}
+impl<V: LinearTerm> AddAssign<V> for IntLinearExp<V> {
+	fn add_assign(&mut self, rhs: V) {
+		self.add_scaled(rhs, 1);
 	}
 }
 
@@ -142,7 +151,7 @@ impl AddAssign<View<bool>> for IntLinearExp {
 	}
 }
 
-impl From<IntVal> for IntLinearExp {
+impl<V: LinearTerm> From<IntVal> for IntLinearExp<V> {
 	fn from(offset: IntVal) -> Self {
 		IntLinearExp {
 			terms: FxHashMap::default(),
@@ -151,14 +160,14 @@ impl From<IntVal> for IntLinearExp {
 	}
 }
 
-impl From<View<IntVal>> for IntLinearExp {
-	fn from(decision: View<IntVal>) -> Self {
+impl<V: LinearTerm> From<V> for IntLinearExp<V> {
+	fn from(decision: V) -> Self {
 		IntLinearExp::from(0) + decision
 	}
 }
 
-impl Mul<IntVal> for IntLinearExp {
-	type Output = IntLinearExp;
+impl<V: LinearTerm> Mul<IntVal> for IntLinearExp<V> {
+	type Output = IntLinearExp<V>;
 
 	fn mul(mut self, rhs: IntVal) -> Self::Output {
 		self *= rhs;
@@ -166,15 +175,15 @@ impl Mul<IntVal> for IntLinearExp {
 	}
 }
 
-impl MulAssign<IntVal> for IntLinearExp {
+impl<V: LinearTerm> MulAssign<IntVal> for IntLinearExp<V> {
 	fn mul_assign(&mut self, rhs: IntVal) {
 		self.terms.iter_mut().for_each(|(_, mult)| *mult *= rhs);
 		self.offset *= rhs;
 	}
 }
 
-impl Neg for IntLinearExp {
-	type Output = IntLinearExp;
+impl<V: LinearTerm> Neg for IntLinearExp<V> {
+	type Output = IntLinearExp<V>;
 
 	fn neg(mut self) -> Self::Output {
 		self *= -1;
@@ -182,17 +191,17 @@ impl Neg for IntLinearExp {
 	}
 }
 
-impl Sub<IntLinearExp> for IntLinearExp {
-	type Output = IntLinearExp;
+impl<V: LinearTerm> Sub<IntLinearExp<V>> for IntLinearExp<V> {
+	type Output = IntLinearExp<V>;
 
-	fn sub(mut self, rhs: IntLinearExp) -> Self::Output {
+	fn sub(mut self, rhs: IntLinearExp<V>) -> Self::Output {
 		self -= rhs;
 		self
 	}
 }
 
-impl Sub<IntVal> for IntLinearExp {
-	type Output = IntLinearExp;
+impl<V: LinearTerm> Sub<IntVal> for IntLinearExp<V> {
+	type Output = IntLinearExp<V>;
 
 	fn sub(mut self, rhs: IntVal) -> Self::Output {
 		self -= rhs;
@@ -200,10 +209,10 @@ impl Sub<IntVal> for IntLinearExp {
 	}
 }
 
-impl Sub<View<IntVal>> for IntLinearExp {
-	type Output = IntLinearExp;
+impl<V: LinearTerm> Sub<V> for IntLinearExp<V> {
+	type Output = IntLinearExp<V>;
 
-	fn sub(mut self, rhs: View<IntVal>) -> Self::Output {
+	fn sub(mut self, rhs: V) -> Self::Output {
 		self -= rhs;
 		self
 	}
@@ -218,21 +227,21 @@ impl Sub<View<bool>> for IntLinearExp {
 	}
 }
 
-impl SubAssign<IntLinearExp> for IntLinearExp {
-	fn sub_assign(&mut self, rhs: IntLinearExp) {
+impl<V: LinearTerm> SubAssign<IntLinearExp<V>> for IntLinearExp<V> {
+	fn sub_assign(&mut self, rhs: IntLinearExp<V>) {
 		self.add_assign(-rhs);
 	}
 }
 
-impl SubAssign<IntVal> for IntLinearExp {
+impl<V: LinearTerm> SubAssign<IntVal> for IntLinearExp<V> {
 	fn sub_assign(&mut self, rhs: IntVal) {
 		self.offset -= rhs;
 	}
 }
 
-impl SubAssign<View<IntVal>> for IntLinearExp {
-	fn sub_assign(&mut self, rhs: View<IntVal>) {
-		self.add_assign(-rhs);
+impl<V: LinearTerm> SubAssign<V> for IntLinearExp<V> {
+	fn sub_assign(&mut self, rhs: V) {
+		self.add_scaled(rhs, -1);
 	}
 }
 
@@ -242,8 +251,8 @@ impl SubAssign<View<bool>> for IntLinearExp {
 	}
 }
 
-impl Sum<IntLinearExp> for IntLinearExp {
-	fn sum<I: Iterator<Item = IntLinearExp>>(iter: I) -> Self {
+impl<V: LinearTerm> Sum<IntLinearExp<V>> for IntLinearExp<V> {
+	fn sum<I: Iterator<Item = IntLinearExp<V>>>(iter: I) -> Self {
 		let mut result = IntLinearExp::from(0);
 		for item in iter {
 			result += item;
@@ -252,8 +261,8 @@ impl Sum<IntLinearExp> for IntLinearExp {
 	}
 }
 
-impl Sum<View<IntVal>> for IntLinearExp {
-	fn sum<I: Iterator<Item = View<IntVal>>>(iter: I) -> Self {
+impl<V: LinearTerm> Sum<V> for IntLinearExp<V> {
+	fn sum<I: Iterator<Item = V>>(iter: I) -> Self {
 		let mut result = IntLinearExp::from(0);
 		for item in iter {
 			result += item;
@@ -269,5 +278,100 @@ impl Sum<View<bool>> for IntLinearExp {
 			result += item;
 		}
 		result
+	}
+}
+
+impl LinearTerm for View<IntVal> {
+	fn into_term(self) -> (Option<Self>, IntVal, IntVal) {
+		match self.0 {
+			IntView::Const(c) => (None, 0, c),
+			IntView::Linear(lin) => (Some(lin.var.into()), lin.scale.get(), lin.offset),
+			IntView::Bool(lin) => {
+				if let BoolView::Const(c) = lin.var.0 {
+					return (None, 0, lin.transform_val(c as IntVal));
+				}
+				let (mut var, mut scale, mut offset) = (lin.var, lin.scale.get(), lin.offset);
+				// Use the positive form of the Boolean view, so that a view and
+				// its negation share one term.
+				if matches!(var.0, BoolView::Decision(v) if v.is_negated())
+					|| matches!(
+						var.0,
+						BoolView::IntNotEq(_, _) | BoolView::IntGreaterEq(_, _)
+					) {
+					var = !var;
+					offset += scale;
+					scale = -scale;
+				}
+				(Some(var.into()), scale, offset)
+			}
+		}
+	}
+}
+
+impl private::Sealed for View<IntVal> {}
+
+impl LinearTerm for solver::View<IntVal> {
+	fn into_term(self) -> (Option<Self>, IntVal, IntVal) {
+		use solver::view::integer::IntView;
+
+		match self.0 {
+			IntView::Const(c) => (None, 0, c),
+			IntView::Linear(lin) => (Some(lin.var.into()), lin.scale.get(), lin.offset),
+			IntView::Bool(lin) => {
+				let (mut var, mut scale, mut offset) = (lin.var, lin.scale.get(), lin.offset);
+				// Use the positive literal, so that a literal and its negation
+				// share one term.
+				if var.is_negated() {
+					var = !var;
+					offset += scale;
+					scale = -scale;
+				}
+				(Some(var.into()), scale, offset)
+			}
+		}
+	}
+}
+
+impl private::Sealed for solver::View<IntVal> {}
+
+/// Sealing helpers for [`LinearTerm`].
+mod private {
+	/// Helper trait that ensures that the [`LinearTerm`](crate::model::expressions::linear::LinearTerm)
+	/// trait cannot be implemented outside of this crate.
+	pub trait Sealed {}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::num::NonZero;
+
+	use crate::{
+		IntVal,
+		model::expressions::linear::IntLinearExp,
+		solver::{Solver, View},
+	};
+
+	#[test]
+	fn solver_views_share_terms() {
+		let mut slv: Solver = Solver::default();
+		let x = slv.new_int_decision(0..=5).view();
+		let b: View<bool> = slv.new_bool_decision().into();
+		let b_int: View<IntVal> = b.into();
+
+		// `(3x + 2) - x + 2 * (1 - b) + 4b - 1`
+		let mut exp = IntLinearExp::from(x * NonZero::new(3).unwrap() + 2);
+		exp -= x;
+		exp += (!b) * 2;
+		exp = exp + b * 4 - 1;
+
+		assert_eq!(exp.offset, 3);
+		assert_eq!(exp.terms.len(), 2);
+		assert_eq!(exp.terms[&x], 2);
+		assert_eq!(exp.terms[&b_int], 2);
+
+		// Constant views only change the offset.
+		let exp = exp + View::<IntVal>::from(7);
+		assert_eq!(exp.offset, 10);
+		assert_eq!(exp.terms.len(), 2);
 	}
 }

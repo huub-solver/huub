@@ -267,6 +267,40 @@ The branch-and-bound loop continues until:
 For a minimization goal, after each solution is found, Huub adds a constraint that the objective must be strictly less than the current best value.
 For a maximization goal, it adds a constraint that the objective must be greater than or equal to the current best value plus one.
 
+### Core-guided optimization
+
+Branch-and-bound search improves the best known solution step by step.
+For an objective that is a sum of many terms, it can be faster to raise the lower bound of the objective instead.
+Core-guided optimization finds a first solution, and then repeatedly searches under the assumption that no term of the objective exceeds its current threshold.
+When such a search fails, the terms that caused the failure (the "core") raise the lower bound, and a new decision variable replaces them in the objective.
+The search is complete when the lower bound reaches the value of the best known solution.
+
+Core-guided optimization requires the terms of the objective, so `minimize()` and `maximize()` accept a linear expression.
+Use `LoweringMap::get_linear` to map a linear expression over model views to the solver, and select the algorithm using `optimization_strategy()`.
+
+```rust
+# extern crate huub;
+# use huub::{
+# 	model::Model,
+# 	solver::{OptimizationStrategy, Solver, Status},
+# };
+# let mut model = Model::default();
+# let x = model.new_int_decision(0..=100);
+# let y = model.new_int_decision(0..=100);
+# model.linear(x + y).ge(10).post().unwrap();
+# let (mut solver, map): (Solver, _) = model.lower().to_solver().unwrap();
+let cost = map.get_linear(&mut solver, &(x * 2 + y));
+let (status, optimal_cost) = solver
+	.solve()
+	.optimization_strategy(OptimizationStrategy::CoreGuided)
+	.minimize(cost);
+assert_eq!((status, optimal_cost), (Status::Complete, Some(10)));
+```
+
+The decision variables that core-guided optimization creates stay in the solver after the search.
+They do not remove any solution.
+From MiniZinc or the command line, use the `--optimization-strategy core-guided` flag.
+
 
 ## Finding All Solutions
 
