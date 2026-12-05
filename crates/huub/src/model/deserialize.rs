@@ -52,7 +52,10 @@ pub enum Branching {
 }
 
 /// Type of an optimization goal found during model or solver deserialization.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// The objective `V` is generally a linear expression, so that an optimization
+/// method can use the terms of the objective.
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Goal<V> {
 	/// Search for a solution that minimizes the given objective.

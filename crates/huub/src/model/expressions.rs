@@ -17,7 +17,9 @@ pub use pindakaas::constraint::propositional_logic::Formula as Proposition;
 use rangelist::RangeList;
 
 pub use crate::model::expressions::{
-	element::ElementConstraint, linear::IntLinearExp, proposition::PropositionConstraint,
+	element::ElementConstraint,
+	linear::{IntLinearExp, LinearTerm},
+	proposition::PropositionConstraint,
 };
 use crate::{
 	IntSet, IntVal,

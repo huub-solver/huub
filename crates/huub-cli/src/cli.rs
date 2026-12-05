@@ -187,6 +187,9 @@ pub struct Cli<'a> {
 	#[arg(long, value_name = "usize", default_value_t = DEFAULT_INT_EAGER_LIMIT, help_heading = CLI_SECTION_INIT)]
 	pub(crate) int_eager_limit: usize,
 
+	/// Set the algorithm used to find an optimal solution.
+	#[arg(long, value_enum, value_name = "strategy", default_value_t = CliOptimizationStrategy::BranchAndBound, help_heading = CLI_SECTION_SEARCH)]
+	pub(crate) optimization_strategy: CliOptimizationStrategy,
 	/// Control whether the solver may restart, overwritten by `-f`.
 	#[arg(long, action = ArgAction::Set, value_parser = BoolishValueParser::new(), value_name = "bool", default_value_t = DEFAULT_RESTART, help_heading = CLI_SECTION_SEARCH)]
 	pub(crate) restart: bool,
@@ -224,6 +227,18 @@ pub struct Cli<'a> {
 	/// Print version information.
 	#[arg(short = 'V', long = "version", action = clap::ArgAction::Version, hide = true)]
 	pub(crate) version: Option<bool>,
+}
+
+/// Optimization algorithms exposed through the CLI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum CliOptimizationStrategy {
+	/// Search for a solution, and then repeatedly search for a better solution
+	/// until no better solution exists.
+	BranchAndBound,
+	/// Search for a first solution, and then raise the lower bound of the
+	/// objective using the unsatisfiable cores of its terms, until the lower
+	/// bound reaches the value of the best solution.
+	CoreGuided,
 }
 
 /// Clause-database reduction target functions exposed through the CLI.
@@ -316,6 +331,7 @@ impl<'a> Cli<'a> {
 			trace_target: self.trace_target,
 			no_trace_target: self.no_trace_target,
 			int_eager_limit: self.int_eager_limit,
+			optimization_strategy: self.optimization_strategy,
 			restart: self.restart,
 			search_strategy: self.search_strategy,
 			search_trigger: self.search_trigger,
@@ -370,6 +386,7 @@ impl Debug for Cli<'_> {
 			.field("no_trace_target", &self.no_trace_target)
 			.field("int_eager_limit", &self.int_eager_limit)
 			.field("restart", &self.restart)
+			.field("optimization_strategy", &self.optimization_strategy)
 			.field("search_strategy", &self.search_strategy)
 			.field("search_trigger", &self.search_trigger)
 			.field("search_interval", &self.search_interval)

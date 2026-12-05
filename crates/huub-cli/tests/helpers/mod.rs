@@ -8,11 +8,12 @@
 /// Define an integration test that checks every optimal solution emitted by the
 /// solver.
 macro_rules! assert_all_optimal {
-	($file:ident) => {
+	($file:ident $(, $arg:expr)*) => {
 		#[test]
 		fn $file() {
 			$crate::helpers::check_all_optimal(
 				&std::path::PathBuf::from(format!("./corpus/{}.fzn.json", stringify!($file))),
+				&[$($arg),*],
 				true,
 				expect_test::expect_file![&format!("../corpus/{}.sol", stringify!($file))],
 			)
@@ -36,11 +37,12 @@ macro_rules! assert_all_solutions {
 
 /// Define an integration test that checks the UNSAT core emitted by the solver.
 macro_rules! assert_core {
-	($file:ident, $status:expr, $core:expr) => {
+	($file:ident, $status:expr, $core:expr $(, $arg:expr)*) => {
 		#[test]
 		fn $file() {
 			$crate::helpers::check_core(
 				&std::path::PathBuf::from(format!("./corpus/{}.fzn.json", stringify!($file))),
+				&[$($arg),*],
 				$status,
 				$core,
 			)
@@ -75,6 +77,20 @@ macro_rules! assert_optimal {
 				true,
 				expect_test::expect_file![&format!("../corpus/{}.sol", stringify!($file))],
 			)
+		}
+	};
+}
+
+/// Define an integration test that checks that every optimization strategy
+/// proves the same optimal objective value.
+macro_rules! assert_same_optimum {
+	($file:ident) => {
+		#[test]
+		fn $file() {
+			$crate::helpers::check_same_optimum(&std::path::PathBuf::from(format!(
+				"./corpus/{}.fzn.json",
+				stringify!($file)
+			)))
 		}
 	};
 }
@@ -119,6 +135,7 @@ pub(crate) use assert_all_solutions;
 pub(crate) use assert_core;
 pub(crate) use assert_first_solution;
 pub(crate) use assert_optimal;
+pub(crate) use assert_same_optimum;
 pub(crate) use assert_search_order;
 pub(crate) use assert_unsat;
 use expect_test::ExpectFile;
@@ -133,10 +150,13 @@ const FZN_SEPARATOR: &str = "----------\n";
 /// The FlatZinc marker that reports an unsatisfiable instance.
 pub(crate) const FZN_UNSATISFIABLE: &str = "=====UNSATISFIABLE=====\n";
 
-/// Run the solver in all-optimal mode and compare the emitted solutions against
-/// an expectation.
-pub(crate) fn check_all_optimal(file: &Path, sort: bool, solns: ExpectFile) {
-	let args: &[OsString] = &["--all-optimal".into(), file.into()];
+/// Run the solver in all-optimal mode (with the additional arguments `args`)
+/// and compare the emitted solutions against an expectation.
+pub(crate) fn check_all_optimal(file: &Path, args: &[&str], sort: bool, solns: ExpectFile) {
+	let args = args
+		.iter()
+		.map(OsString::from)
+		.chain(["--all-optimal".into(), file.into()]);
 	let output = run_solver(args);
 	let stdout = String::from_utf8(output).unwrap();
 	assert!(!stdout.is_empty(), "Solver did not produce any output");
@@ -167,15 +187,21 @@ pub(crate) fn check_all_solutions(file: &Path, sort: bool, solns: ExpectFile) {
 	solns.assert_eq(&stdout);
 }
 
-/// Run the solver once and assert that the FlatZinc output contains a
+/// Run the solver once (with the additional arguments `args`) and assert that
+/// the FlatZinc output contains a
 /// `%%%mzn-core: [<expected>]` line. The check is order-insensitive: the
 /// reported core is split on `, ` and compared to `expected` as multisets.
 ///
 /// `expected_status_marker` must equal one of [`FZN_UNSATISFIABLE`] or
 /// [`FZN_COMPLETE`]; the solver's final line is verified to match it so the
 /// test fails loudly if the model becomes satisfiable for an unrelated reason.
-pub(crate) fn check_core(file: &Path, expected_status_marker: &str, expected_core: &[&str]) {
-	let output = run_solver(vec![file.as_os_str()]);
+pub(crate) fn check_core(
+	file: &Path,
+	args: &[&str],
+	expected_status_marker: &str,
+	expected_core: &[&str],
+) {
+	let output = run_solver(args.iter().map(OsString::from).chain([file.into()]));
 	let stdout = String::from_utf8(output).unwrap();
 	let core_line = stdout
 		.lines()
@@ -224,6 +250,34 @@ pub(crate) fn check_final(file: &Path, expect_optimal: bool, expect_sol: ExpectF
 	);
 	slice = &slice[..slice.len() - FZN_SEPARATOR.len()];
 	expect_sol.assert_eq(slice);
+}
+
+/// Run the solver once for every optimization strategy, and assert that every
+/// run proves the same optimal objective value.
+pub(crate) fn check_same_optimum(file: &Path) {
+	/// The prefix of the statistics line that reports the objective value.
+	const OBJECTIVE_STAT: &str = "%%%mzn-stat: internalObjective=";
+
+	let optimum = |strategy: &str| -> String {
+		let args: &[OsString] = &[
+			"--statistics".into(),
+			"--optimization-strategy".into(),
+			strategy.into(),
+			file.into(),
+		];
+		let output = run_solver(args);
+		let stdout = String::from_utf8(output).unwrap();
+		assert!(
+			stdout.ends_with(FZN_COMPLETE),
+			"`{strategy}` did not end with a complete marker:\n{stdout}"
+		);
+		stdout
+			.lines()
+			.find_map(|l| l.strip_prefix(OBJECTIVE_STAT))
+			.unwrap_or_else(|| panic!("`{strategy}` did not report an objective value:\n{stdout}"))
+			.to_owned()
+	};
+	assert_eq!(optimum("branch-and-bound"), optimum("core-guided"));
 }
 
 /// Run the solver once and assert that it reports the instance as
