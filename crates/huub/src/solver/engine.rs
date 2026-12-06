@@ -900,28 +900,41 @@ impl EngineReason {
 		mut clause: ClauseBuilder<'_>,
 	) {
 		clause.push(head);
+		if let Some((propagator, data)) = self.extend_clause(&state.trail.reason_trail, &mut clause)
+		{
+			let mut explanation = EngineReasonSink(clause);
+			props[propagator as usize].explain(
+				state,
+				Decision(head).into(),
+				data,
+				&mut explanation,
+			);
+		}
+	}
+
+	/// Push the clause literals of a `Small` or `Eager` reason to `clause`, or
+	/// return the propagator and data of a `Lazy` reason, which must be
+	/// recomputed by the propagator.
+	pub(crate) fn extend_clause(
+		self,
+		reason_trail: &[RawLit],
+		clause: &mut impl Extend<RawLit>,
+	) -> Option<(u32, u64)> {
 		match self {
 			EngineReason::Small { len, lits } => {
 				clause.extend(lits.iter().take(len as usize).map(|lit| lit.unwrap()));
+				None
 			}
 			EngineReason::Eager { begin, len } => {
 				let (begin, len) = (begin as usize, len as usize);
 				debug_assert!(
-					begin + len <= state.trail.reason_trail.len(),
+					begin + len <= reason_trail.len(),
 					"stale reason range into the arena"
 				);
-				let slice = &state.trail.reason_trail[begin..begin + len];
-				clause.extend(slice.iter().copied());
+				clause.extend(reason_trail[begin..begin + len].iter().copied());
+				None
 			}
-			EngineReason::Lazy { propagator, data } => {
-				let mut explanation = EngineReasonSink(clause);
-				props[propagator as usize].explain(
-					state,
-					Decision(head).into(),
-					data,
-					&mut explanation,
-				);
-			}
+			EngineReason::Lazy { propagator, data } => Some((propagator, data)),
 		}
 	}
 

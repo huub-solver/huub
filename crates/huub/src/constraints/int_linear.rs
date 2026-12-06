@@ -732,6 +732,21 @@ where
 	}
 }
 
+impl<OV: OverflowMode, IV> IntLinearLessEqBounds<OV, IV> {
+	/// Create a new [`IntLinearLessEqBounds`] propagator that enforces that the
+	/// sum of `terms` is at most `max`, without posting it.
+	///
+	/// The caller is responsible for choosing an [`OverflowMode`] that is
+	/// valid for the domains of `terms`.
+	pub(crate) fn new(terms: Vec<IV>, max: OV::Accumulator) -> Self {
+		Self {
+			terms,
+			max,
+			reification: True,
+		}
+	}
+}
+
 impl IntLinearLessEqBounds<OverflowPossible, solver::View<IntVal>> {
 	/// Create a new [`IntLinearLessEqBounds`] propagator and post it in the
 	/// solver.
@@ -767,17 +782,11 @@ impl IntLinearLessEqBounds<OverflowPossible, solver::View<IntVal>> {
 		);
 
 		if IntLinear::can_overflow(solver, &vars, max) {
-			solver.add_propagator(Box::new(Self {
-				terms: vars,
-				max,
-				reification: True,
-			}));
+			solver.add_propagator(Box::new(Self::new(vars, max)));
 		} else {
-			solver.add_propagator(Box::new(IntLinearLessEqBounds::<OverflowImpossible, _> {
-				terms: vars,
-				max: max as IntVal,
-				reification: True,
-			}));
+			solver.add_propagator(Box::new(
+				IntLinearLessEqBounds::<OverflowImpossible, _>::new(vars, max as IntVal),
+			));
 		}
 	}
 }
