@@ -9,6 +9,9 @@ predicate int_eq_imp(var int: a, var int: b, var bool: r);
 predicate int_le_imp(var int: a, var int: b, var bool: r);
 predicate int_ne_imp(var int: a, var int: b, var bool: r);
 
+% Half-reify set membership of an integer decision variable
+predicate set_in_imp(var int: x, set of int: S, var bool: r);
+
 % Fully reify integer comparisons of a variable and a constant (these become
 % literal views)
 predicate int_eq_reif(var int: a, int: b, var bool: r);

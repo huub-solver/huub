@@ -988,7 +988,53 @@ mod tests {
 			LiteralStrategy, Solver,
 			Value::{self, Int},
 		},
+		tests::assert_implied_constraint,
 	};
+
+	/// Whether the first occurrence of each value in `values` among `vals`
+	/// happens in the order of `values`.
+	fn precedes(vals: &[IntVal], values: &[IntVal]) -> bool {
+		let first = |v| vals.iter().position(|&x| x == v);
+		values.windows(2).all(|w| match (first(w[0]), first(w[1])) {
+			(_, None) => true,
+			(None, Some(_)) => false,
+			(Some(i), Some(j)) => i < j,
+		})
+	}
+
+	#[test]
+	fn test_implied_value_precede() {
+		// Consecutive values, values with a gap, and values in decreasing
+		// order.
+		for values in [vec![1, 2, 3], vec![0, 2, 3], vec![3, 1]] {
+			assert_implied_constraint(
+				&[0..=3, 0..=3, 0..=3, 0..=3],
+				|prb, r, x| {
+					prb.value_precede(x.iter().copied())
+						.values(values.clone())
+						.implied_by(r)
+						.post()
+				},
+				|x| precedes(x, &values),
+			);
+		}
+		// The sequential precede chain, with values that are not positive.
+		assert_implied_constraint(
+			&[-1..=3, -1..=3, -1..=3, 0..=2],
+			|prb, r, x| prb.value_precede(x.iter().copied()).implied_by(r).post(),
+			|x| precedes(x, &[1, 2, 3]),
+		);
+		// A repeated decision, and a constant view.
+		assert_implied_constraint(
+			&[1..=3, 1..=3],
+			|prb, r, x| {
+				prb.value_precede([x[0], 2.into(), x[1], x[0]])
+					.implied_by(r)
+					.post()
+			},
+			|x| precedes(&[x[0], 2, x[1], x[0]], &[1, 2, 3]),
+		);
+	}
 
 	#[test]
 	#[traced_test]

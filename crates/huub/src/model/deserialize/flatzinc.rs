@@ -145,6 +145,8 @@ pub enum AnnotationIdent {
 pub enum ConstraintIdent {
 	/// "huub_all_different_int"
 	AllDifferentInt,
+	/// "huub_all_different_int_imp"
+	AllDifferentIntImp,
 	/// "array_bool_and"
 	ArrayBoolAnd,
 	/// "array_bool_element"
@@ -181,10 +183,19 @@ pub enum ConstraintIdent {
 	BoolXor,
 	/// "huub_circuit"
 	Circuit,
-	/// "cumulative"
+	/// "huub_circuit_imp"
+	CircuitImp,
+	/// "huub_cumulative"
 	Cumulative,
+	/// "huub_cumulative_imp"
+	CumulativeImp,
 	/// "huub_diffn_int" and "huub_diffn_nonstrict_int"
 	DiffnInt {
+		/// Whether the constraint is strict or non-strict.
+		strict: bool,
+	},
+	/// "huub_diffn_int_imp" and "huub_diffn_nonstrict_int_imp"
+	DiffnIntImp {
 		/// Whether the constraint is strict or non-strict.
 		strict: bool,
 	},
@@ -193,8 +204,15 @@ pub enum ConstraintIdent {
 		/// Whether the constraint is strict or non-strict.
 		strict: bool,
 	},
+	/// "huub_diffn_k_int_imp" and "huub_diffn_nonstrict_k_int_imp"
+	DiffnKIntImp {
+		/// Whether the constraint is strict or non-strict.
+		strict: bool,
+	},
 	/// "huub_disjunctive_strict"
 	DisjuctiveStrict,
+	/// "huub_disjunctive_strict_imp"
+	DisjunctiveStrictImp,
 	/// "int_abs"
 	IntAbs,
 	/// "int_abs"
@@ -247,16 +265,26 @@ pub enum ConstraintIdent {
 	Regular,
 	/// "huub_seq_precede_chain_int"
 	SeqPrecedeChainInt,
+	/// "huub_seq_precede_chain_int_imp"
+	SeqPrecedeChainIntImp,
 	/// "set_in"
 	SetIn,
-	/// "huub_subcircuit"
-	Subcircuit,
+	/// "set_in_imp"
+	SetInImp,
 	/// "set_in_reif"
 	SetInReif,
+	/// "huub_subcircuit"
+	Subcircuit,
+	/// "huub_subcircuit_imp"
+	SubcircuitImp,
 	/// "huub_table_int"
 	TableInt,
+	/// "huub_table_int_imp"
+	TableIntImp,
 	/// "huub_value_precede_chain_int"
 	ValuePrecedeChain,
+	/// "huub_value_precede_chain_int_imp"
+	ValuePrecedeChainImp,
 }
 
 /// Errors that can occur when converting a [`FlatZinc`] instance to a [`Model`]
@@ -534,6 +562,7 @@ impl ConstraintIdent {
 	pub fn as_str(&self) -> &'static str {
 		match self {
 			Self::AllDifferentInt => "huub_all_different_int",
+			Self::AllDifferentIntImp => "huub_all_different_int_imp",
 			Self::ArrayBoolAnd => "array_bool_and",
 			Self::ArrayBoolElement => "array_bool_element",
 			Self::ArrayBoolXor => "array_bool_xor",
@@ -552,12 +581,19 @@ impl ConstraintIdent {
 			Self::BoolNot => "bool_not",
 			Self::BoolXor => "bool_xor",
 			Self::Circuit => "huub_circuit",
+			Self::CircuitImp => "huub_circuit_imp",
 			Self::Cumulative => "huub_cumulative",
+			Self::CumulativeImp => "huub_cumulative_imp",
 			Self::DiffnInt { strict: false } => "huub_diffn_nonstrict_int",
 			Self::DiffnInt { strict: true } => "huub_diffn_int",
 			Self::DiffnKInt { strict: false } => "huub_diffn_nonstrict_k_int",
 			Self::DiffnKInt { strict: true } => "huub_diffn_k_int",
+			Self::DiffnIntImp { strict: false } => "huub_diffn_nonstrict_int_imp",
+			Self::DiffnIntImp { strict: true } => "huub_diffn_int_imp",
+			Self::DiffnKIntImp { strict: false } => "huub_diffn_nonstrict_k_int_imp",
+			Self::DiffnKIntImp { strict: true } => "huub_diffn_k_int_imp",
 			Self::DisjuctiveStrict => "huub_disjunctive_strict",
+			Self::DisjunctiveStrictImp => "huub_disjunctive_strict_imp",
 			Self::IntAbs => "int_abs",
 			Self::IntDiv => "int_div",
 			Self::IntEq => "int_eq",
@@ -584,11 +620,16 @@ impl ConstraintIdent {
 			Self::IntTimes => "int_times",
 			Self::Regular => "huub_regular",
 			Self::SeqPrecedeChainInt => "huub_seq_precede_chain_int",
+			Self::SeqPrecedeChainIntImp => "huub_seq_precede_chain_int_imp",
 			Self::SetIn => "set_in",
+			Self::SetInImp => "set_in_imp",
 			Self::SetInReif => "set_in_reif",
 			Self::Subcircuit => "huub_subcircuit",
+			Self::SubcircuitImp => "huub_subcircuit_imp",
 			Self::TableInt => "huub_table_int",
+			Self::TableIntImp => "huub_table_int_imp",
 			Self::ValuePrecedeChain => "huub_value_precede_chain_int",
+			Self::ValuePrecedeChainImp => "huub_value_precede_chain_int_imp",
 		}
 	}
 }
@@ -618,22 +659,34 @@ impl TryFrom<&str> for ConstraintIdent {
 			"bool_not" => Ok(Self::BoolNot),
 			"bool_xor" => Ok(Self::BoolXor),
 			"huub_all_different_int" => Ok(Self::AllDifferentInt),
+			"huub_all_different_int_imp" => Ok(Self::AllDifferentIntImp),
 			"huub_array_int_maximum" => Ok(Self::ArrayIntMaximum),
 			"huub_array_int_minimum" => Ok(Self::ArrayIntMinimum),
 			"huub_assume" => Ok(Self::Assume),
 			"huub_bool_clause_reif" => Ok(Self::BoolClauseReif),
 			"huub_circuit" => Ok(Self::Circuit),
+			"huub_circuit_imp" => Ok(Self::CircuitImp),
 			"huub_cumulative" => Ok(Self::Cumulative),
+			"huub_cumulative_imp" => Ok(Self::CumulativeImp),
 			"huub_diffn_int" => Ok(Self::DiffnInt { strict: true }),
+			"huub_diffn_int_imp" => Ok(Self::DiffnIntImp { strict: true }),
 			"huub_diffn_k_int" => Ok(Self::DiffnKInt { strict: true }),
-			"huub_diffn_nonstrict_k_int" => Ok(Self::DiffnKInt { strict: false }),
+			"huub_diffn_k_int_imp" => Ok(Self::DiffnKIntImp { strict: true }),
 			"huub_diffn_nonstrict_int" => Ok(Self::DiffnInt { strict: false }),
+			"huub_diffn_nonstrict_int_imp" => Ok(Self::DiffnIntImp { strict: false }),
+			"huub_diffn_nonstrict_k_int" => Ok(Self::DiffnKInt { strict: false }),
+			"huub_diffn_nonstrict_k_int_imp" => Ok(Self::DiffnKIntImp { strict: false }),
 			"huub_disjunctive_strict" => Ok(Self::DisjuctiveStrict),
+			"huub_disjunctive_strict_imp" => Ok(Self::DisjunctiveStrictImp),
 			"huub_regular" => Ok(Self::Regular),
 			"huub_seq_precede_chain_int" => Ok(Self::SeqPrecedeChainInt),
+			"huub_seq_precede_chain_int_imp" => Ok(Self::SeqPrecedeChainIntImp),
 			"huub_subcircuit" => Ok(Self::Subcircuit),
+			"huub_subcircuit_imp" => Ok(Self::SubcircuitImp),
 			"huub_table_int" => Ok(Self::TableInt),
+			"huub_table_int_imp" => Ok(Self::TableIntImp),
 			"huub_value_precede_chain_int" => Ok(Self::ValuePrecedeChain),
+			"huub_value_precede_chain_int_imp" => Ok(Self::ValuePrecedeChainImp),
 			"int_abs" => Ok(Self::IntAbs),
 			"int_div" => Ok(Self::IntDiv),
 			"int_eq" => Ok(Self::IntEq),
@@ -659,6 +712,7 @@ impl TryFrom<&str> for ConstraintIdent {
 			"int_pow" => Ok(Self::IntPow),
 			"int_times" => Ok(Self::IntTimes),
 			"set_in" => Ok(Self::SetIn),
+			"set_in_imp" => Ok(Self::SetInImp),
 			"set_in_reif" => Ok(Self::SetInReif),
 			_ => Err(()),
 		}
@@ -1635,6 +1689,14 @@ impl<'a> FznModelBuilder<'a> {
 					expected,
 				})
 			};
+			// Separate the trailing implication argument of a half-reified
+			// constraint from its other arguments. A half-reified constraint
+			// without any arguments is reported by the argument count check
+			// of its arm.
+			let split_implication = |implied: bool| match c.args.split_last() {
+				Some((r, args)) if implied => (args, Some(r)),
+				_ => (c.args.as_slice(), None),
+			};
 
 			match ident {
 				ConstraintIdent::ArrayBoolAnd => {
@@ -1871,10 +1933,13 @@ impl<'a> FznModelBuilder<'a> {
 					}
 					self.prb.proposition(f).post()?;
 				}
-				ConstraintIdent::DiffnInt { strict } => {
-					let [x, y, dx, dy] = c.args.as_slice() else {
-						return num_args_err(4);
+				ConstraintIdent::DiffnInt { strict } | ConstraintIdent::DiffnIntImp { strict } => {
+					let implied = matches!(ident, ConstraintIdent::DiffnIntImp { .. });
+					let (args, implied_by) = split_implication(implied);
+					let [x, y, dx, dy] = args else {
+						return num_args_err(4 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let origins: Result<_, FlatZincError> = self
 						.arg_array(x)?
 						.iter()
@@ -1893,12 +1958,17 @@ impl<'a> FznModelBuilder<'a> {
 						.origins(origins?)
 						.sizes(sizes?)
 						.strict(strict)
+						.maybe_implied_by(implied_by)
 						.post()?;
 				}
-				ConstraintIdent::DiffnKInt { strict } => {
-					let [box_posn, box_size, d] = c.args.as_slice() else {
-						return num_args_err(3);
+				ConstraintIdent::DiffnKInt { strict }
+				| ConstraintIdent::DiffnKIntImp { strict } => {
+					let implied = matches!(ident, ConstraintIdent::DiffnKIntImp { .. });
+					let (args, implied_by) = split_implication(implied);
+					let [box_posn, box_size, d] = args else {
+						return num_args_err(3 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let dimensions = usize::try_from(self.arg_par_int(d)?).map_err(|_| {
 						FlatZincError::InvalidArgumentType {
 							expected: "positive integer",
@@ -1942,12 +2012,16 @@ impl<'a> FznModelBuilder<'a> {
 						.origins(origins)
 						.sizes(sizes)
 						.strict(strict)
+						.maybe_implied_by(implied_by)
 						.post()?;
 				}
-				ConstraintIdent::AllDifferentInt => {
-					let [args] = c.args.as_slice() else {
-						return num_args_err(1);
+				ConstraintIdent::AllDifferentInt | ConstraintIdent::AllDifferentIntImp => {
+					let implied = ident == ConstraintIdent::AllDifferentIntImp;
+					let (args, implied_by) = split_implication(implied);
+					let [args] = args else {
+						return num_args_err(1 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let args = self.arg_array(args)?;
 					let args: Vec<_> = args.iter().map(|l| self.lit_int(l)).try_collect()?;
 					let (bounds, value, domain) = match (
@@ -1975,12 +2049,22 @@ impl<'a> FznModelBuilder<'a> {
 						.maybe_bounds_propagation(bounds)
 						.maybe_value_propagation(value)
 						.maybe_domain_propagation(domain)
+						.maybe_implied_by(implied_by)
 						.post()?;
 				}
-				ConstraintIdent::Circuit | ConstraintIdent::Subcircuit => {
-					let [arr, offset] = c.args.as_slice() else {
-						return num_args_err(2);
+				ConstraintIdent::Circuit
+				| ConstraintIdent::CircuitImp
+				| ConstraintIdent::Subcircuit
+				| ConstraintIdent::SubcircuitImp => {
+					let implied = matches!(
+						ident,
+						ConstraintIdent::CircuitImp | ConstraintIdent::SubcircuitImp
+					);
+					let (args, implied_by) = split_implication(implied);
+					let [arr, offset] = args else {
+						return num_args_err(2 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let args = self.arg_array(arr)?;
 					let args: Vec<_> = args.iter().map(|l| self.lit_int(l)).try_collect()?;
 					let offset = self.arg_par_int(offset)?;
@@ -1994,9 +2078,13 @@ impl<'a> FznModelBuilder<'a> {
 					self.prb
 						.circuit(args)
 						.offset(offset)
-						.subcircuit(ident == ConstraintIdent::Subcircuit)
+						.subcircuit(matches!(
+							ident,
+							ConstraintIdent::Subcircuit | ConstraintIdent::SubcircuitImp
+						))
 						.maybe_no_cycle_propagation(no_cycle)
 						.maybe_scc_propagation(scc)
+						.maybe_implied_by(implied_by)
 						.post()?;
 				}
 				ConstraintIdent::ArrayIntMaximum | ConstraintIdent::ArrayIntMinimum => {
@@ -2036,10 +2124,13 @@ impl<'a> FznModelBuilder<'a> {
 						.reified_by(r)
 						.post()?;
 				}
-				ConstraintIdent::Cumulative => {
-					let [starts, durations, usages, r] = c.args.as_slice() else {
-						return num_args_err(4);
+				ConstraintIdent::Cumulative | ConstraintIdent::CumulativeImp => {
+					let implied = ident == ConstraintIdent::CumulativeImp;
+					let (args, implied_by) = split_implication(implied);
+					let [starts, durations, usages, capacity] = args else {
+						return num_args_err(4 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let starts = self
 						.arg_array(starts)?
 						.iter()
@@ -2055,7 +2146,7 @@ impl<'a> FznModelBuilder<'a> {
 						.iter()
 						.map(|l| self.lit_int(l))
 						.try_collect()?;
-					let r = self.arg_int(r)?;
+					let capacity = self.arg_int(capacity)?;
 					let (energy_overload_check, edge_finding, opportunistic) = match (
 						Self::anns_contains(
 							&c.ann,
@@ -2086,16 +2177,20 @@ impl<'a> FznModelBuilder<'a> {
 						.start_times(starts)
 						.durations(durations)
 						.usages(usages)
-						.capacity(r)
+						.capacity(capacity)
 						.maybe_energy_overload_checking(energy_overload_check)
 						.maybe_edge_finding_propagation(edge_finding)
 						.maybe_opportunistic_edge_finding_propagation(opportunistic)
+						.maybe_implied_by(implied_by)
 						.post()?;
 				}
-				ConstraintIdent::DisjuctiveStrict => {
-					let [starts, durations] = c.args.as_slice() else {
-						return num_args_err(2);
+				ConstraintIdent::DisjuctiveStrict | ConstraintIdent::DisjunctiveStrictImp => {
+					let implied = ident == ConstraintIdent::DisjunctiveStrictImp;
+					let (args, implied_by) = split_implication(implied);
+					let [starts, durations] = args else {
+						return num_args_err(2 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let start_times = self
 						.arg_array(starts)?
 						.iter()
@@ -2132,6 +2227,7 @@ impl<'a> FznModelBuilder<'a> {
 						.maybe_edge_finding_propagation(edge_finding)
 						.maybe_not_last_propagation(not_last)
 						.maybe_detectable_precedence_propagation(detectable_precedence)
+						.maybe_implied_by(implied_by)
 						.post()?;
 				}
 				ConstraintIdent::Regular => {
@@ -2177,10 +2273,13 @@ impl<'a> FznModelBuilder<'a> {
 					self.convert_regular_to_tables(x, d, q0, f)
 						.map_err(FlatZincError::from)?;
 				}
-				ConstraintIdent::TableInt => {
-					let [args, table] = c.args.as_slice() else {
-						return num_args_err(2);
+				ConstraintIdent::TableInt | ConstraintIdent::TableIntImp => {
+					let implied = ident == ConstraintIdent::TableIntImp;
+					let (args, implied_by) = split_implication(implied);
+					let [args, table] = args else {
+						return num_args_err(2 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let args = self.arg_array(args)?;
 					let args: Vec<_> = args.iter().map(|l| self.lit_int(l)).try_collect()?;
 					let table = self.arg_array(table)?;
@@ -2195,7 +2294,10 @@ impl<'a> FznModelBuilder<'a> {
 							),
 						});
 					}
-					if table.is_empty() {
+					// An empty table can never be satisfied. If the constraint
+					// is half-reified, then the posted constraint instead
+					// refutes its implication.
+					if table.is_empty() && implied_by.is_none() {
 						return Err(self.prb.declare_conflict(NO_REASON).into());
 					}
 					let table: Vec<Vec<_>> = table
@@ -2204,20 +2306,33 @@ impl<'a> FznModelBuilder<'a> {
 						.into_iter()
 						.map(|c| c.collect())
 						.collect();
-					self.prb.table(args).values(table).post()?;
+					self.prb
+						.table(args)
+						.values(table)
+						.maybe_implied_by(implied_by)
+						.post()?;
 				}
-				ConstraintIdent::SeqPrecedeChainInt => {
-					let [args] = c.args.as_slice() else {
-						return num_args_err(1);
+				ConstraintIdent::SeqPrecedeChainInt | ConstraintIdent::SeqPrecedeChainIntImp => {
+					let implied = ident == ConstraintIdent::SeqPrecedeChainIntImp;
+					let (args, implied_by) = split_implication(implied);
+					let [args] = args else {
+						return num_args_err(1 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let args = self.arg_array(args)?;
 					let args: Vec<_> = args.iter().map(|l| self.lit_int(l)).try_collect()?;
-					self.prb.value_precede(args).post()?;
+					self.prb
+						.value_precede(args)
+						.maybe_implied_by(implied_by)
+						.post()?;
 				}
-				ConstraintIdent::ValuePrecedeChain => {
-					let [values, variables] = c.args.as_slice() else {
-						return num_args_err(2);
+				ConstraintIdent::ValuePrecedeChain | ConstraintIdent::ValuePrecedeChainImp => {
+					let implied = ident == ConstraintIdent::ValuePrecedeChainImp;
+					let (args, implied_by) = split_implication(implied);
+					let [values, variables] = args else {
+						return num_args_err(2 + usize::from(implied));
 					};
+					let implied_by = implied_by.map(|r| self.arg_bool(r)).transpose()?;
 					let values: Vec<_> = self
 						.arg_array(values)?
 						.iter()
@@ -2228,7 +2343,11 @@ impl<'a> FznModelBuilder<'a> {
 						.iter()
 						.map(|l| self.lit_int(l))
 						.try_collect()?;
-					self.prb.value_precede(variables).values(values).post()?;
+					self.prb
+						.value_precede(variables)
+						.values(values)
+						.maybe_implied_by(implied_by)
+						.post()?;
 				}
 				ConstraintIdent::IntAbs => {
 					let [origin, abs] = c.args.as_slice() else {
@@ -2417,6 +2536,21 @@ impl<'a> FznModelBuilder<'a> {
 
 					x.restrict_domain(&mut self.prb, &s, NO_REASON)?;
 				}
+				ConstraintIdent::SetInImp => {
+					let [x, s, r] = c.args.as_slice() else {
+						return num_args_err(3);
+					};
+					let x = self.arg_int(x)?;
+					let s = self.arg_par_set(s)?;
+					let r = self.arg_bool(r)?;
+
+					self.prb
+						.contains(s)
+						.member(x)
+						.result(true)
+						.implied_by(r)
+						.post()?;
+				}
 				ConstraintIdent::SetInReif => {
 					let [x, s, r] = c.args.as_slice() else {
 						return num_args_err(3);
@@ -2579,6 +2713,56 @@ mod tests {
 	#[test]
 	fn ident_size() {
 		assert_eq!(size_of::<FznIdent>(), size_of::<Box<str>>());
+	}
+
+	/// A half-reified constraint identifier that does not round-trip would make
+	/// the reader reject the `_imp` predicates declared in Huub's MiniZinc
+	/// library.
+	#[test]
+	fn implied_constraint_ident_roundtrips() {
+		const IMPLIED_IDENTS: &[(ConstraintIdent, &str)] = &[
+			(
+				ConstraintIdent::AllDifferentIntImp,
+				"huub_all_different_int_imp",
+			),
+			(ConstraintIdent::CircuitImp, "huub_circuit_imp"),
+			(ConstraintIdent::CumulativeImp, "huub_cumulative_imp"),
+			(
+				ConstraintIdent::DiffnIntImp { strict: true },
+				"huub_diffn_int_imp",
+			),
+			(
+				ConstraintIdent::DiffnIntImp { strict: false },
+				"huub_diffn_nonstrict_int_imp",
+			),
+			(
+				ConstraintIdent::DiffnKIntImp { strict: true },
+				"huub_diffn_k_int_imp",
+			),
+			(
+				ConstraintIdent::DiffnKIntImp { strict: false },
+				"huub_diffn_nonstrict_k_int_imp",
+			),
+			(
+				ConstraintIdent::DisjunctiveStrictImp,
+				"huub_disjunctive_strict_imp",
+			),
+			(
+				ConstraintIdent::SeqPrecedeChainIntImp,
+				"huub_seq_precede_chain_int_imp",
+			),
+			(ConstraintIdent::SetInImp, "set_in_imp"),
+			(ConstraintIdent::SubcircuitImp, "huub_subcircuit_imp"),
+			(ConstraintIdent::TableIntImp, "huub_table_int_imp"),
+			(
+				ConstraintIdent::ValuePrecedeChainImp,
+				"huub_value_precede_chain_int_imp",
+			),
+		];
+		for &(ident, name) in IMPLIED_IDENTS {
+			assert_eq!(ident.as_str(), name);
+			assert_eq!(ConstraintIdent::try_from(name), Ok(ident));
+		}
 	}
 
 	#[test]

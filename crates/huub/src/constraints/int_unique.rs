@@ -23,17 +23,24 @@ use crate::{
 	DeepClone, IntVal,
 	actions::{IntAnalyzeActions, IntEvent, IntInspectionActions, ReasoningEngine},
 	constraints::{
-		Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus,
+		Conflict, Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus,
+		meta_implied::{Implied, ImpliedConstraint, refute},
 	},
 	lower::{LoweringContext, LoweringError},
-	model::View,
+	model::{SimplificationContext, View},
 };
 
 /// Representation of the integer `unique` constraint within a model.
 ///
 /// This constraint enforces that all the given integer decisions take different
 /// values.
-#[derive(Clone, Debug, DeepClone, Eq, Hash, PartialEq)]
+///
+/// A clone is a new constraint on the same decisions, with the same
+/// configuration, but without the state of its propagators. The value
+/// consistent propagator records events in its advisors, which must not be
+/// copied into a constraint that is posted anew (e.g., by [`Implied`] when its
+/// implication becomes `true`). [`DeepClone`] copies the state.
+#[derive(Debug, DeepClone, Eq, Hash, PartialEq)]
 pub struct IntUnique {
 	/// Instance of the [`IntUniqueBounds`] propagator.
 	pub(crate) bounds_prop: IntUniqueBounds<View<IntVal>>,
@@ -70,6 +77,19 @@ impl IntUnique {
 	/// creating a [`Solver`](crate::solver::Solver) object.
 	pub fn value_propagation(&self) -> bool {
 		self.value_propagation.unwrap_or(false)
+	}
+}
+
+impl Clone for IntUnique {
+	fn clone(&self) -> Self {
+		let vars = self.bounds_prop.vars.clone();
+		IntUnique {
+			bounds_prop: IntUniqueBounds::new(vars.clone()),
+			value_prop: IntUniqueValue::new(vars),
+			bounds_propagation: self.bounds_propagation,
+			value_propagation: self.value_propagation,
+			domain_propagation: self.domain_propagation,
+		}
 	}
 }
 
@@ -171,6 +191,50 @@ where
 	}
 }
 
+impl ImpliedConstraint for IntUnique {
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: View<bool>,
+	) -> Result<SimplificationStatus, Conflict<View<bool>>> {
+		let vars = &self.bounds_prop.vars;
+		if !vars.iter().all_unique() {
+			return refute(ctx, implication);
+		}
+		let fixed = vars.iter().filter_map(|v| v.val(ctx)).collect_vec();
+		if !fixed.iter().all_unique() {
+			return refute(ctx, implication);
+		}
+		Ok(if fixed.len() == vars.len() {
+			SimplificationStatus::Subsumed
+		} else {
+			SimplificationStatus::NoFixpoint
+		})
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		// Only the bounds consistent propagator is used. The value and domain
+		// consistent propagators record events in their advisors, which
+		// [`Implied`] does not support.
+		let vars = self
+			.bounds_prop
+			.vars
+			.iter()
+			.map(|&v| slv.solver_view(v))
+			.collect_vec();
+		if vars.len() <= 1 {
+			return Ok(());
+		}
+		Implied::post(slv, implication, IntUniqueBounds::new(vars));
+		Ok(())
+	}
+}
+
 impl<E> Propagator<E> for IntUnique
 where
 	E: ReasoningEngine,
@@ -208,9 +272,11 @@ where
 
 #[cfg(test)]
 mod tests {
+	use expect_test::expect;
+	use itertools::Itertools;
 	use tracing_test::traced_test;
 
-	use crate::{IntSet, model::Model};
+	use crate::{IntSet, model::Model, tests::assert_implied_constraint};
 
 	#[test]
 	#[traced_test]
@@ -226,6 +292,71 @@ mod tests {
 		.collect();
 
 		assert!(prb.unique(prev.iter().copied()).post().is_err());
+	}
+
+	#[test]
+	fn test_implied_unique() {
+		assert_implied_constraint(
+			&[0..=2, 1..=3, 0..=3],
+			|prb, r, x| prb.unique(x.iter().copied()).implied_by(r).post(),
+			|x| x.iter().all_unique(),
+		);
+		// The propagation options do not disable the implied constraint.
+		for (bounds, value, domain) in [(false, true, false), (false, false, true)] {
+			assert_implied_constraint(
+				&[0..=2, 1..=3, 0..=3],
+				|prb, r, x| {
+					prb.unique(x.iter().copied())
+						.bounds_propagation(bounds)
+						.value_propagation(value)
+						.domain_propagation(domain)
+						.implied_by(r)
+						.post()
+				},
+				|x| x.iter().all_unique(),
+			);
+		}
+		// More decisions than values, and a decision that is fixed.
+		assert_implied_constraint(
+			&[0..=1, 0..=1, 0..=1, 1..=1],
+			|prb, r, x| prb.unique(x.iter().copied()).implied_by(r).post(),
+			|x| x.iter().all_unique(),
+		);
+		// A repeated decision, and a constant view.
+		assert_implied_constraint(
+			&[0..=2, 0..=2],
+			|prb, r, x| prb.unique([x[0], x[1], x[0]]).implied_by(r).post(),
+			|_| false,
+		);
+		assert_implied_constraint(
+			&[0..=2, 0..=2],
+			|prb, r, x| prb.unique([x[0], 1.into(), x[1]]).implied_by(r).post(),
+			|x| [x[0], 1, x[1]].iter().all_unique(),
+		);
+	}
+
+	#[test]
+	fn test_implied_unique_fixed_implication() {
+		// The implication is fixed to `true` during simplification, after the
+		// constraint is initialized with a fixed decision.
+		for value_propagation in [false, true] {
+			let mut prb = Model::default();
+			let x = prb.new_int_decisions(3, 0..=2);
+			let r = prb.new_bool_decision();
+			prb.unique(x.clone())
+				.value_propagation(value_propagation)
+				.implied_by(r)
+				.post()
+				.unwrap();
+			prb.linear(x[0]).eq(1).post().unwrap();
+			prb.proposition(r).post().unwrap();
+			prb.expect_solutions(
+				&x,
+				expect![[r#"
+    1, 0, 2
+    1, 2, 0"#]],
+			);
+		}
 	}
 
 	/// The bounds consistent propagator keeps the decisions that were fixed

@@ -1,29 +1,150 @@
 use std::{
 	any::{Any, TypeId},
 	fmt::Debug,
+	iter::once,
 	num::NonZero,
+	ops::RangeInclusive,
 };
 
 use expect_test::{Expect, expect};
-use itertools::Itertools;
+use itertools::{Itertools, iproduct};
 use pindakaas::constraint::propositional_logic::Formula;
 use tracing_test::traced_test;
 
 use crate::{
 	IntSet, IntVal,
 	constraints::{
-		Conflict,
+		Conflict, Nogood,
 		int_linear::{IntLinearLessEqBounds, IntLinearNotEqValue},
 	},
-	model::{Model, deserialize::AnyView as ModelView},
+	lower::LoweringError,
+	model::{Model, View as ModelViewOf, deserialize::AnyView as ModelView},
 	solver::{
 		AnyView as SolverView, LiteralStrategy, Solver, Status, Valuation, Value,
-		branchers::{DecisionSelection, DomainSelection, IntBrancher},
+		branchers::{BoolBrancher, DecisionSelection, DomainSelection, IntBrancher},
 		decision::Decision,
 		solving_context::SolvingContext,
 		view::View,
 	},
 };
+
+/// Assert that the constraint posted by `post` enforces `r -> c`, where `c`
+/// holds for the values of the integer decisions if `pred` is `true`.
+///
+/// The integer decisions have the domains `domains`. The check is run with
+/// `r` as a Boolean decision, and with `r` fixed to `true` and to `false`.
+/// The solutions found must be exactly the assignments that satisfy `r -> c`.
+/// Each check is run with three searches: the default search, a search that
+/// fixes the integer decisions before `r`, and a search that fixes the first
+/// half of the integer decisions, then `r`, and then the other integer
+/// decisions. The second search runs the check mode of
+/// [`Implied`](crate::constraints::meta_implied::Implied) for every partial
+/// assignment of the integer decisions. The third search also enforces the
+/// constraint after the check mode has seen changes.
+pub(crate) fn assert_implied_constraint(
+	domains: &[RangeInclusive<IntVal>],
+	post: impl Fn(
+		&mut Model,
+		ModelViewOf<bool>,
+		&[ModelViewOf<IntVal>],
+	) -> Result<(), Nogood<ModelViewOf<bool>>>,
+	pred: impl Fn(&[IntVal]) -> bool,
+) {
+	for (r_val, search) in iproduct!([None, Some(true), Some(false)], 0..3) {
+		let mut prb = Model::default();
+		let r: ModelViewOf<bool> = match r_val {
+			None => prb.new_bool_decision(),
+			Some(b) => b.into(),
+		};
+		let vars = domains
+			.iter()
+			.map(|d| prb.new_int_decision(d.clone()))
+			.collect_vec();
+		let posted = post(&mut prb, r, &vars);
+
+		let mut expected = domains
+			.iter()
+			.cloned()
+			.multi_cartesian_product()
+			.flat_map(|vals| {
+				let holds = pred(&vals);
+				[false, true]
+					.into_iter()
+					.filter(move |&b| r_val.is_none_or(|r| r == b) && (!b || holds))
+					.map(move |b| (b, vals.clone()))
+			})
+			.collect_vec();
+		expected.sort();
+
+		let mut found = Vec::new();
+		let lowered: Result<Result<(Solver, _), _>, _> = posted.map(|()| prb.lower().to_solver());
+		match lowered {
+			Ok(Ok((mut slv, map))) => {
+				let r_lit = map.get(&mut slv, r);
+				let r = map.get_any(&mut slv, r.into());
+				let vars = vars.iter().map(|&v| map.get(&mut slv, v)).collect_vec();
+				let split = match search {
+					0 => 0,
+					1 => vars.len(),
+					_ => vars.len().div_ceil(2),
+				};
+				if search != 0 {
+					IntBrancher::new_in(
+						&mut slv,
+						vars[..split].to_vec(),
+						DecisionSelection::InputOrder,
+						DomainSelection::IndomainMin,
+					);
+					BoolBrancher::new_in(
+						&mut slv,
+						vec![r_lit],
+						DecisionSelection::InputOrder,
+						DomainSelection::IndomainMax,
+					);
+					IntBrancher::new_in(
+						&mut slv,
+						vars[split..].to_vec(),
+						DecisionSelection::InputOrder,
+						DomainSelection::IndomainMin,
+					);
+				}
+				let all = once(r).chain(vars.iter().map(|&v| v.into())).collect_vec();
+				let mut solns: Vec<Vec<Value>> = Vec::new();
+				let status = slv
+					.solve()
+					.all_solutions(all.clone())
+					.collect_solutions_in(all, &mut solns)
+					.satisfy();
+				assert!(matches!(status, Status::Complete | Status::Unsatisfiable));
+				for sol in solns {
+					let Value::Bool(b) = sol[0] else {
+						unreachable!()
+					};
+					let vals = sol[1..]
+						.iter()
+						.map(|v| {
+							let Value::Int(i) = v else { unreachable!() };
+							*i
+						})
+						.collect_vec();
+					found.push((b, vals));
+				}
+			}
+			Ok(Err(LoweringError::Simplification(_))) | Err(_) => {}
+			Ok(Err(e)) => panic!("unexpected lowering error: {e}"),
+		}
+		found.sort();
+		let missing = expected.iter().filter(|s| !found.contains(s)).collect_vec();
+		let extra = found.iter().filter(|s| !expected.contains(s)).collect_vec();
+		assert!(
+			missing.is_empty() && extra.is_empty() && found.len() == expected.len(),
+			"implication {r_val:?}, search {search}: missing solutions \
+			 {missing:?}, wrong solutions {extra:?}, {} solutions found, {} expected",
+			found.len(),
+			expected.len(),
+		);
+	}
+}
 
 #[test]
 fn it_works() {

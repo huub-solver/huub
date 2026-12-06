@@ -7,16 +7,19 @@ use std::{
 };
 
 use crate::{
-	DeepClone,
+	DeepClone, IntVal,
 	actions::{
-		InitActions, IntDecisionActions, IntPropCond, PostingActions, ReasonActions,
-		ReasoningContext, ReasoningEngine,
+		BoolInspectionActions, InitActions, IntDecisionActions, IntInspectionActions, IntPropCond,
+		PostingActions, ReasonActions, ReasoningContext, ReasoningEngine,
 	},
 	constraints::{
-		BoolModelActions, BoolSolverActions, Constraint, IntModelActions, IntSolverActions,
-		Propagator, SimplificationStatus,
+		BoolModelActions, BoolSolverActions, Conflict, Constraint, IntModelActions,
+		IntSolverActions, Propagator, SimplificationStatus,
+		int_linear::IntLinear,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator, refute},
 	},
 	lower::{LoweringContext, LoweringError},
+	model::{self, SimplificationContext},
 	solver::{
 		Decision, IntLitMeaning, View, engine::Engine, queue::PriorityLevel,
 		view::boolean::BoolView,
@@ -93,6 +96,71 @@ where
 		IntAbsBounds::post(slv, origin, abs);
 		Ok(())
 	}
+}
+
+impl ImpliedConstraint
+	for IntAbsBounds<model::View<IntVal>, model::View<IntVal>, model::View<bool>>
+{
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<SimplificationStatus, Conflict<model::View<bool>>> {
+		let IntAbsBounds {
+			origin,
+			abs,
+			origin_positive,
+		} = *self;
+		if let (Some(o), Some(a)) = (origin.val(ctx), abs.val(ctx)) {
+			return if o.checked_abs() == Some(a) {
+				Ok(SimplificationStatus::Subsumed)
+			} else {
+				refute(ctx, implication)
+			};
+		}
+		let rewritten = match origin_positive.val(ctx) {
+			Some(true) => {
+				IntLinear::post_implied_eq(ctx, &[(origin, 1), (abs, -1)], 0, implication)
+			}
+			Some(false) => {
+				IntLinear::post_implied_eq(ctx, &[(origin, 1), (abs, 1)], 0, implication)
+			}
+			None => false,
+		};
+		Ok(if rewritten {
+			SimplificationStatus::Subsumed
+		} else {
+			SimplificationStatus::NoFixpoint
+		})
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let IntAbsBounds {
+			origin,
+			abs,
+			origin_positive,
+		} = *self;
+		// The sign of the origin is only known to be undecided if the
+		// implication is `true`, so it is kept as a view.
+		let propagator = IntAbsBounds {
+			origin: slv.solver_view(origin),
+			abs: slv.solver_view(abs),
+			origin_positive: slv.solver_view(origin_positive),
+		};
+		Implied::post(slv, implication, propagator);
+		Ok(())
+	}
+}
+
+impl<B, I1, I2> ImpliedPropagator for IntAbsBounds<I1, I2, B> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
 }
 
 impl<B, E, I1, I2> Propagator<E> for IntAbsBounds<I1, I2, B>
@@ -198,8 +266,71 @@ mod tests {
 
 	use crate::{
 		constraints::int_abs::IntAbsBounds,
+		model::Model,
 		solver::{LiteralStrategy, Solver},
+		tests::assert_implied_constraint,
 	};
+
+	#[test]
+	#[traced_test]
+	fn test_implied_int_abs() {
+		// The sign of the origin is undecided, known to be non-negative, and
+		// known to be negative. The absolute value can be negative, and it
+		// cannot always be the absolute value of the origin.
+		for origin in [-3..=3, 0..=3, -3..=-1] {
+			assert_implied_constraint(
+				&[origin, -2..=2],
+				|prb, r, x| prb.abs(x[0]).result(x[1]).implied_by(r).post(),
+				|x| x[0].abs() == x[1],
+			);
+		}
+	}
+
+	#[test]
+	#[traced_test]
+	#[expect(
+		clippy::single_range_in_vec_init,
+		reason = "the array is the list of domains, which has one element"
+	)]
+	fn test_implied_int_abs_const() {
+		// The origin is a constant view, so the rewrite has a constant term.
+		for origin in [-2_i64, 0, 2] {
+			assert_implied_constraint(
+				&[-3..=3],
+				|prb, r, x| prb.abs(origin).result(x[0]).implied_by(r).post(),
+				|x| origin.abs() == x[0],
+			);
+		}
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_implied_int_abs_reified() {
+		// The implication is also reified by another constraint: `r <-> x <=
+		// 0`.
+		let mut prb = Model::default();
+		let x = prb.new_int_decision(-2..=2);
+		let y = prb.new_int_decision(-2..=2);
+		let r = prb.linear(x).le(0).reify();
+		prb.abs(x).result(y).implied_by(r).post().unwrap();
+		prb.expect_solutions(
+			&[x, y],
+			expect![[r#"
+    -2, 2
+    -1, 1
+    0, 0
+    1, -2
+    1, -1
+    1, 0
+    1, 1
+    1, 2
+    2, -2
+    2, -1
+    2, 0
+    2, 1
+    2, 2"#]],
+		);
+	}
 
 	#[test]
 	#[traced_test]

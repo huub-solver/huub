@@ -15,11 +15,14 @@ use crate::{
 		ReasoningContext, ReasoningEngine, SimplificationActions, Trailed, TrailingActions,
 	},
 	constraints::{
-		Constraint, IntModelActions, IntSolverActions, NO_REASON, Propagator, SimplificationStatus,
+		Conflict, Constraint, IntModelActions, IntSolverActions, NO_REASON, Propagator,
+		SimplificationStatus,
+		int_linear::IntLinear,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator, refute},
 	},
 	lower::{LoweringContext, LoweringError},
-	model::View,
-	solver::{IntLitMeaning, engine::Engine, queue::PriorityLevel},
+	model::{SimplificationContext, View},
+	solver::{self, BoolView, IntLitMeaning, engine::Engine, queue::PriorityLevel},
 };
 
 /// Bounds consistent propagator for the `array_element` constraint with an
@@ -104,15 +107,32 @@ impl<I1, I2, I3> IntArrayElementBounds<I1, I2, I3> {
 		I2: IntSolverActions<Engine> + IntDecisionActions<E>,
 		I3: IntSolverActions<Engine>,
 	{
-		// Remove out-of-bound values from the index variables
-		let index_ub = index.lit(solver, IntLitMeaning::Less(collection.len() as IntVal));
-		let index_lb = index.lit(solver, IntLitMeaning::GreaterEq(0));
-		solver.add_clause([index_ub])?;
-		solver.add_clause([index_lb])?;
+		Self::post_clauses(solver, &collection, &index, None)?;
 
 		let me = Self::new(solver, collection, index, result);
 		solver.add_propagator(Box::new(me));
 
+		Ok(())
+	}
+
+	/// Post the clauses that restrict the index to the bounds of the array.
+	///
+	/// If `guard` is given, then it is added to each clause, so the clauses are
+	/// only enforced if `guard` is `false`.
+	fn post_clauses<E>(
+		solver: &mut E,
+		collection: &[I1],
+		index: &I2,
+		guard: Option<E::Atom>,
+	) -> Result<(), E::Conflict>
+	where
+		E: PostingActions + ?Sized,
+		I2: IntDecisionActions<E>,
+	{
+		let index_ub = index.lit(solver, IntLitMeaning::Less(collection.len() as IntVal));
+		let index_lb = index.lit(solver, IntLitMeaning::GreaterEq(0));
+		solver.add_clause(guard.iter().cloned().chain([index_ub]))?;
+		solver.add_clause(guard.into_iter().chain([index_lb]))?;
 		Ok(())
 	}
 }
@@ -189,6 +209,68 @@ where
 	}
 }
 
+impl ImpliedConstraint for IntArrayElementBounds<View<IntVal>, View<IntVal>, View<IntVal>> {
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: View<bool>,
+	) -> Result<SimplificationStatus, Conflict<View<bool>>> {
+		let IntArrayElementBounds {
+			vars,
+			index,
+			result,
+			..
+		} = &self;
+		let in_bounds = |i: IntVal| i >= 0 && i < vars.len() as IntVal;
+		if !index.domain(ctx).iter().flatten().any(in_bounds) {
+			// No index selects an element.
+			return refute(ctx, implication);
+		}
+		let rewritten = match index.val(ctx) {
+			Some(i) => IntLinear::post_implied_eq(
+				ctx,
+				&[(vars[i as usize], 1), (*result, -1)],
+				0,
+				implication,
+			),
+			None => false,
+		};
+		Ok(if rewritten {
+			SimplificationStatus::Subsumed
+		} else {
+			SimplificationStatus::NoFixpoint
+		})
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let guard = match implication.0 {
+			BoolView::Const(false) => return Ok(()),
+			BoolView::Const(true) => None,
+			BoolView::Lit(_) => Some(!implication),
+		};
+		let vars: Vec<_> = self.vars.iter().map(|&v| slv.solver_view(v)).collect();
+		let index = slv.solver_view(self.index);
+		let result = slv.solver_view(self.result);
+		IntArrayElementBounds::<_, _, solver::View<IntVal>>::post_clauses(
+			slv, &vars, &index, guard,
+		)?;
+		let propagator = IntArrayElementBounds::new(slv, vars, index, result);
+		Implied::post(slv, implication, propagator);
+		Ok(())
+	}
+}
+
+impl<I1, I2, I3> ImpliedPropagator for IntArrayElementBounds<I1, I2, I3> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
+}
+
 impl<E, I1, I2, I3> Propagator<E> for IntArrayElementBounds<I1, I2, I3>
 where
 	E: ReasoningEngine,
@@ -219,6 +301,12 @@ where
 		skip(self, ctx)
 	)]
 	fn propagate(&mut self, ctx: &mut E::PropagationContext<'_>) -> Result<(), E::Conflict> {
+		// The index is within the bounds of the array. A clause enforces this,
+		// but it does not hold in check mode of [`Implied`].
+		self.index.tighten_min(ctx, 0, NO_REASON)?;
+		self.index
+			.tighten_max(ctx, self.vars.len() as IntVal - 1, NO_REASON)?;
+
 		// ensure bounds of result and self.vars[self.index] are consistent when
 		// self.index is fixed only trigger when self.index is fixed and (1) y
 		// is updated or (2) self.vars[self.index] is updated
@@ -463,11 +551,12 @@ mod tests {
 	use tracing_test::traced_test;
 
 	use crate::{
-		IntSet,
+		IntSet, IntVal,
 		actions::{IntInspectionActions, IntPropagationActions},
 		constraints::{NO_REASON, int_array_element::IntArrayElementBounds},
 		model::Model,
 		solver::{LiteralStrategy, Solver},
+		tests::assert_implied_constraint,
 	};
 
 	#[test]
@@ -510,6 +599,15 @@ mod tests {
 
 		assert_eq!(index.domain(&prb), (1..=2).into());
 		assert_eq!(result.bounds(&prb), (3, 4));
+	}
+
+	/// Whether `index` selects an element of `array` that is equal to
+	/// `result`.
+	fn selects(array: &[IntVal], index: IntVal, result: IntVal) -> bool {
+		usize::try_from(index)
+			.ok()
+			.and_then(|i| array.get(i))
+			.is_some_and(|&v| v == result)
 	}
 
 	#[test]
@@ -610,5 +708,86 @@ mod tests {
 				.post()
 				.is_err()
 		);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_implied_bool_decision_element() {
+		// The Boolean decisions are represented by integer decisions with
+		// domain `0..=1`.
+		for index in [-1..=2, 1..=1, 2..=2] {
+			assert_implied_constraint(
+				&[index, 0..=1, 0..=1, 0..=1],
+				|prb, r, x| {
+					prb.element(vec![x[1].eq(1), x[2].eq(1)])
+						.index(x[0])
+						.result(x[3].eq(1))
+						.implied_by(r)
+						.post()
+				},
+				|x| selects(&x[1..3], x[0], x[3]),
+			);
+		}
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_implied_bool_value_element() {
+		for index in [-1..=3, 1..=1, 3..=3] {
+			assert_implied_constraint(
+				&[index, 0..=1],
+				|prb, r, x| {
+					prb.element(vec![true, false, true])
+						.index(x[0])
+						.result(x[1].eq(1))
+						.implied_by(r)
+						.post()
+				},
+				|x| selects(&[1, 0, 1], x[0], x[1]),
+			);
+		}
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_implied_int_decision_element() {
+		// The index is undecided, fixed within the bounds of the array, and
+		// fixed outside the bounds of the array, and all decisions are fixed.
+		for [i, a, b, c, r] in [
+			[-1..=3, 0..=1, 0..=1, 1..=2, 0..=2],
+			[1..=1, 0..=1, 0..=2, 1..=2, 0..=2],
+			[3..=3, 0..=1, 0..=1, 1..=2, 0..=2],
+			[2..=2, 0..=0, 1..=1, 2..=2, 2..=2],
+		] {
+			assert_implied_constraint(
+				&[i, a, b, c, r],
+				|prb, r, x| {
+					prb.element(vec![x[1], x[2], x[3]])
+						.index(x[0])
+						.result(x[4])
+						.implied_by(r)
+						.post()
+				},
+				|x| selects(&x[1..4], x[0], x[4]),
+			);
+		}
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_implied_int_value_element() {
+		for index in [-1..=3, 1..=1, 3..=3] {
+			assert_implied_constraint(
+				&[index, 0..=4],
+				|prb, r, x| {
+					prb.element(vec![3, 1, 3])
+						.index(x[0])
+						.result(x[1])
+						.implied_by(r)
+						.post()
+				},
+				|x| selects(&[3, 1, 3], x[0], x[1]),
+			);
+		}
 	}
 }

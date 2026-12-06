@@ -13,11 +13,14 @@ use crate::{
 		ReasoningEngine, SimplificationActions,
 	},
 	constraints::{
-		BoolModelActions, BoolSolverActions, Constraint, IntModelActions, IntSolverActions,
-		NO_REASON, Propagator, SimplificationStatus,
+		BoolModelActions, BoolSolverActions, Conflict, Constraint, IntModelActions,
+		IntSolverActions, NO_REASON, Propagator, SimplificationStatus,
+		meta_implied::{ImpliedConstraint, refute},
 	},
 	lower::{LoweringContext, LoweringError},
-	model::{expressions::proposition::PropositionConstraint, view::View},
+	model::{
+		Model, SimplificationContext, expressions::proposition::PropositionConstraint, view::View,
+	},
 };
 
 /// Representation of the integer `contains` constraint within a model.
@@ -34,6 +37,27 @@ pub struct IntSetContainsReif {
 	/// The Boolean variable that indicates if the integer decision variable is
 	/// in the set.
 	pub(crate) reif: View<bool>,
+}
+
+impl IntSetContainsReif {
+	/// The propositional logic formula that is equivalent to the constraint,
+	/// in terms of the literals of `var`.
+	fn formula(&self) -> Formula<View<bool>> {
+		let membership = if self.set.iter().len() == 1 {
+			let lb = *self.set.min().unwrap();
+			let ub = *self.set.max().unwrap();
+			Formula::And(vec![self.var.geq(lb).into(), self.var.leq(ub).into()])
+		} else {
+			Formula::Or(
+				self.set
+					.iter()
+					.flatten()
+					.map(|v| self.var.eq(v).into())
+					.collect(),
+			)
+		};
+		Formula::Equiv(vec![membership, self.reif.into()])
+	}
 }
 
 impl<E> Constraint<E> for IntSetContainsReif
@@ -108,31 +132,57 @@ where
 	}
 
 	fn to_solver(&self, slv: &mut LoweringContext<'_>) -> Result<(), LoweringError> {
-		if self.set.iter().len() == 1 {
-			let lb = *self.set.min().unwrap();
-			let ub = *self.set.max().unwrap();
-			<PropositionConstraint as Constraint<E>>::to_solver(
-				&PropositionConstraint(Formula::Equiv(vec![
-					Formula::And(vec![self.var.geq(lb).into(), self.var.leq(ub).into()]),
-					self.reif.into(),
-				])),
-				slv,
-			)
+		<PropositionConstraint as Constraint<E>>::to_solver(
+			&PropositionConstraint(self.formula()),
+			slv,
+		)
+	}
+}
+
+impl ImpliedConstraint for IntSetContainsReif {
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: View<bool>,
+	) -> Result<SimplificationStatus, Conflict<View<bool>>> {
+		// Values outside of the domain of `var` cannot be taken, so they are
+		// removed from the set. The domain of `var` is not changed, because the
+		// constraint is not enforced if the implication is `false`.
+		let domain = self.var.domain(ctx);
+		self.set = self.set.intersect(&domain);
+		let member = if self.set.is_empty() {
+			false
+		} else if domain == self.set {
+			true
 		} else {
-			let eq_lits = self
-				.set
-				.iter()
-				.flatten()
-				.map(|v| self.var.eq(v).into())
-				.collect();
-			<PropositionConstraint as Constraint<E>>::to_solver(
-				&PropositionConstraint(Formula::Equiv(vec![
-					self.reif.into(),
-					Formula::Or(eq_lits),
-				])),
-				slv,
-			)
+			return Ok(SimplificationStatus::NoFixpoint);
+		};
+		// The membership is known, so the constraint is `implication ->
+		// (reif = member)`.
+		let reif = if member { self.reif } else { !self.reif };
+		match reif.val(ctx) {
+			Some(true) => Ok(SimplificationStatus::Subsumed),
+			Some(false) => refute(ctx, implication),
+			None => {
+				let _ = ctx.post_constraint(PropositionConstraint(Formula::Or(vec![
+					(!implication).into(),
+					reif.into(),
+				])));
+				Ok(SimplificationStatus::Subsumed)
+			}
 		}
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: View<bool>,
+	) -> Result<(), LoweringError> {
+		let formula = Formula::Implies(Box::new(implication.into()), Box::new(self.formula()));
+		<PropositionConstraint as Constraint<Model>>::to_solver(
+			&PropositionConstraint(formula),
+			slv,
+		)
 	}
 }
 
@@ -149,5 +199,63 @@ where
 
 	fn propagate(&mut self, _: &mut E::PropagationContext<'_>) -> Result<(), E::Conflict> {
 		unreachable!()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use crate::{IntSet, IntVal, tests::assert_implied_constraint};
+
+	#[test]
+	#[expect(
+		clippy::single_range_in_vec_init,
+		reason = "the arrays are lists of domains or sets, some with one element"
+	)]
+	fn test_implied_contains() {
+		// The sets are one interval, several intervals, disjoint from the
+		// domain, and a superset of the domain.
+		let sets: [&[_]; 4] = [&[1..=3], &[-2..=-2, 0..=1, 3..=3], &[5..=6], &[-5..=5]];
+		for set in sets {
+			let collection: IntSet = set.iter().cloned().collect();
+			let member = |v: IntVal| set.iter().any(|r| r.contains(&v));
+			assert_implied_constraint(
+				&[-3..=3, 0..=1],
+				|prb, r, x| {
+					prb.contains(collection.clone())
+						.member(x[0])
+						.result(x[1].eq(1))
+						.implied_by(r)
+						.post()
+				},
+				|x| member(x[0]) == (x[1] == 1),
+			);
+			for result in [true, false] {
+				assert_implied_constraint(
+					&[-3..=3],
+					|prb, r, x| {
+						prb.contains(collection.clone())
+							.member(x[0])
+							.result(result)
+							.implied_by(r)
+							.post()
+					},
+					|x| member(x[0]) == result,
+				);
+			}
+			// The result is the implication, or its negation.
+			for negate in [false, true] {
+				assert_implied_constraint(
+					&[-3..=3],
+					|prb, r, x| {
+						prb.contains(collection.clone())
+							.member(x[0])
+							.result(if negate { !r } else { r })
+							.implied_by(r)
+							.post()
+					},
+					|x| member(x[0]) != negate,
+				);
+			}
+		}
 	}
 }

@@ -49,10 +49,10 @@
     { "id" : "huub_disjunctive_strict", "args" : ["X_INTRODUCED_53_", [2, 25, 10, 1]]},
     { "id" : "huub_disjunctive_strict", "args" : ["X_INTRODUCED_55_", [5, 10, 30, 1]]},
     { "id" : "huub_array_int_maximum", "args" : ["objective", "X_INTRODUCED_60_"], "defines" : "objective"},
-    { "id" : "int_lin_eq", "args" : [[1, -1], ["X_INTRODUCED_19_", "X_INTRODUCED_56_"], -5], "defines" : "X_INTRODUCED_56_"},
-    { "id" : "int_lin_eq", "args" : [[1, -1], ["X_INTRODUCED_23_", "X_INTRODUCED_57_"], -10], "defines" : "X_INTRODUCED_57_"},
-    { "id" : "int_lin_eq", "args" : [[1, -1], ["X_INTRODUCED_27_", "X_INTRODUCED_58_"], -30], "defines" : "X_INTRODUCED_58_"},
-    { "id" : "int_lin_eq", "args" : [[1, -1], ["X_INTRODUCED_31_", "X_INTRODUCED_59_"], -90], "defines" : "X_INTRODUCED_59_"}
+    { "id" : "int_lin_eq", "args" : ["X_INTRODUCED_36_", ["X_INTRODUCED_19_", "X_INTRODUCED_56_"], -5], "defines" : "X_INTRODUCED_56_"},
+    { "id" : "int_lin_eq", "args" : ["X_INTRODUCED_36_", ["X_INTRODUCED_23_", "X_INTRODUCED_57_"], -10], "defines" : "X_INTRODUCED_57_"},
+    { "id" : "int_lin_eq", "args" : ["X_INTRODUCED_36_", ["X_INTRODUCED_27_", "X_INTRODUCED_58_"], -30], "defines" : "X_INTRODUCED_58_"},
+    { "id" : "int_lin_eq", "args" : ["X_INTRODUCED_36_", ["X_INTRODUCED_31_", "X_INTRODUCED_59_"], -90], "defines" : "X_INTRODUCED_59_"}
   ],
   "output": ["objective", "start"],
   "solve": { "method" : "minimize", "objective" : "objective", "ann" : [{ "id" : "int_search", "args" : ["start", "smallest", "indomain_min", "complete"]}] },

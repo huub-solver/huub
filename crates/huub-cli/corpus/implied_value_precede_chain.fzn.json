@@ -1,0 +1,18 @@
+{
+  "variables": {
+    "X_INTRODUCED_16_" : { "type" : "int", "domain" : [[1, 4]] },
+    "X_INTRODUCED_17_" : { "type" : "int", "domain" : [[1, 4]] },
+    "X_INTRODUCED_18_" : { "type" : "int", "domain" : [[1, 4]] },
+    "b" : { "type" : "bool" }
+  },
+  "arrays": {
+    "X_INTRODUCED_19_" : { "a": [3, 1, 4] },
+    "x" : { "a": ["X_INTRODUCED_16_", "X_INTRODUCED_17_", "X_INTRODUCED_18_"] }
+  },
+  "constraints": [
+    { "id" : "huub_value_precede_chain_int_imp", "args" : ["X_INTRODUCED_19_", "x", "b"]}
+  ],
+  "output": ["b", "x"],
+  "solve": { "method" : "satisfy" },
+  "version": "1.0"
+}

@@ -13,14 +13,17 @@ use crate::{
 		ReasoningContext, ReasoningEngine,
 	},
 	constraints::{
-		Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus, reason_ty,
+		Conflict, Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus,
+		int_linear::IntLinear,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator, refute},
+		reason_ty,
 	},
 	helpers::{
 		div_ceil, div_floor,
 		overflow::{OverflowImpossible, OverflowMode, OverflowPossible},
 	},
 	lower::{LoweringContext, LoweringError},
-	model::View,
+	model::{SimplificationContext, View},
 	solver::{engine::Engine, queue::PriorityLevel},
 };
 
@@ -128,6 +131,72 @@ where
 		IntMulBounds::post(ctx, f1, f2, p);
 		Ok(())
 	}
+}
+
+impl<OM: OverflowMode> ImpliedConstraint
+	for IntMulBounds<OM, View<IntVal>, View<IntVal>, View<IntVal>>
+{
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: View<bool>,
+	) -> Result<SimplificationStatus, Conflict<View<bool>>> {
+		let IntMulBounds {
+			factor1,
+			factor2,
+			product,
+			..
+		} = *self;
+		let rewritten = match (factor1.val(ctx), factor2.val(ctx), product.val(ctx)) {
+			(Some(f1), Some(f2), Some(p)) => {
+				return if f1.checked_mul(f2) == Some(p) {
+					Ok(SimplificationStatus::Subsumed)
+				} else {
+					refute(ctx, implication)
+				};
+			}
+			(Some(f1), _, _) => {
+				IntLinear::post_implied_eq(ctx, &[(factor2, f1), (product, -1)], 0, implication)
+			}
+			(_, Some(f2), _) => {
+				IntLinear::post_implied_eq(ctx, &[(factor1, f2), (product, -1)], 0, implication)
+			}
+			_ => false,
+		};
+		Ok(if rewritten {
+			SimplificationStatus::Subsumed
+		} else {
+			SimplificationStatus::NoFixpoint
+		})
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let IntMulBounds {
+			factor1,
+			factor2,
+			product,
+			..
+		} = *self;
+		let propagator = IntMulBounds::<OM, _, _, _> {
+			factor1: slv.solver_view(factor1),
+			factor2: slv.solver_view(factor2),
+			product: slv.solver_view(product),
+			overflow_mode: PhantomData,
+		};
+		Implied::post(slv, implication, propagator);
+		Ok(())
+	}
+}
+
+impl<OM: OverflowMode, I1, I2, I3> ImpliedPropagator for IntMulBounds<OM, I1, I2, I3> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
 }
 
 impl<OM, E, I1, I2, I3> Propagator<E> for IntMulBounds<OM, I1, I2, I3>
@@ -243,7 +312,9 @@ mod tests {
 	use crate::{
 		IntVal,
 		constraints::int_mul::IntMulBounds,
+		model::Model,
 		solver::{LiteralStrategy, Solver},
+		tests::assert_implied_constraint,
 	};
 
 	#[test]
@@ -312,6 +383,65 @@ mod tests {
 		1, 0, 0
 		1, 1, 1
 		1, 2, 2"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_implied_int_mul() {
+		// The factors are undecided, the first factor is fixed, the second
+		// factor is fixed to zero, and all decisions are fixed.
+		for [f1, f2, p] in [
+			[-2..=2, -2..=2, -3..=3],
+			[2..=2, -2..=2, -3..=3],
+			[-2..=2, 0..=0, -1..=1],
+			[2..=2, -1..=-1, -2..=-2],
+			[2..=2, -1..=-1, 2..=2],
+		] {
+			assert_implied_constraint(
+				&[f1, f2, p],
+				|prb, r, x| prb.mul(x[0], x[1]).result(x[2]).implied_by(r).post(),
+				|x| x[0] * x[1] == x[2],
+			);
+		}
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_implied_int_mul_aliased() {
+		// The fixed factor gives a rewrite with a repeated decision, and a
+		// constant view as a factor gives the same rewrite.
+		for c in [-1..=-1, 0..=0, 1..=1, 2..=2] {
+			assert_implied_constraint(
+				&[-2..=2, c],
+				|prb, r, x| prb.mul(x[0], x[1]).result(x[0]).implied_by(r).post(),
+				|x| x[0] * x[1] == x[0],
+			);
+		}
+		assert_implied_constraint(
+			&[-2..=2, -4..=4],
+			|prb, r, x| prb.mul(x[0], 2.into()).result(x[1]).implied_by(r).post(),
+			|x| x[0] * 2 == x[1],
+		);
+	}
+
+	#[test]
+	fn test_int_mul_aliased() {
+		// A product that is also a factor is unified with a multiple of
+		// itself, which must not create an alias cycle.
+		let mut prb = Model::default();
+		let x = prb.new_int_decisions(4, -2..=2);
+		for (&x, c) in x.iter().zip([-1, 0, 1, 2]) {
+			prb.mul(x, c.into()).result(x).post().unwrap();
+		}
+		prb.expect_solutions(
+			&x,
+			expect![[r#"
+    0, 0, -2, 0
+    0, 0, -1, 0
+    0, 0, 0, 0
+    0, 0, 1, 0
+    0, 0, 2, 0"#]],
 		);
 	}
 

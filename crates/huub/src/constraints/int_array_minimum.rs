@@ -3,12 +3,18 @@
 //! decision variables.
 
 use crate::{
-	DeepClone,
-	actions::{InitActions, IntPropCond, PostingActions, ReasonActions, ReasoningEngine},
+	DeepClone, IntVal,
+	actions::{
+		InitActions, IntInspectionActions, IntPropCond, PostingActions, ReasonActions,
+		ReasoningEngine,
+	},
 	constraints::{
-		Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus,
+		Conflict, Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus,
+		int_linear::IntLinear,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator, refute},
 	},
 	lower::{LoweringContext, LoweringError},
+	model::{self, SimplificationContext},
 	solver::{IntLitMeaning, engine::Engine, queue::PriorityLevel},
 };
 
@@ -88,6 +94,64 @@ where
 	}
 }
 
+impl ImpliedConstraint for IntArrayMinimumBounds<model::View<IntVal>, model::View<IntVal>> {
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<SimplificationStatus, Conflict<model::View<bool>>> {
+		// A decision whose lower bound is greater than the upper bound of the
+		// minimum cannot be the minimum if the constraint holds, so it is
+		// removed. If no decision can be the minimum, then the constraint is
+		// violated.
+		let max_min = self.min.max(ctx);
+		self.vars.retain(|v| v.min(ctx) <= max_min);
+		let IntArrayMinimumBounds { vars, min } = &self;
+		match vars[..] {
+			[] => refute(ctx, implication),
+			[v] => Ok(
+				if IntLinear::post_implied_eq(ctx, &[(v, 1), (*min, -1)], 0, implication) {
+					SimplificationStatus::Subsumed
+				} else {
+					SimplificationStatus::NoFixpoint
+				},
+			),
+			_ => {
+				if let Some(m) = min.val(ctx)
+					&& let Some(vals) = vars.iter().map(|v| v.val(ctx)).collect::<Option<Vec<_>>>()
+				{
+					return if vals.into_iter().min() == Some(m) {
+						Ok(SimplificationStatus::Subsumed)
+					} else {
+						refute(ctx, implication)
+					};
+				}
+				Ok(SimplificationStatus::NoFixpoint)
+			}
+		}
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let propagator = IntArrayMinimumBounds {
+			vars: self.vars.iter().map(|&v| slv.solver_view(v)).collect(),
+			min: slv.solver_view(self.min),
+		};
+		Implied::post(slv, implication, propagator);
+		Ok(())
+	}
+}
+
+impl<I1, I2> ImpliedPropagator for IntArrayMinimumBounds<I1, I2> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
+}
+
 impl<E, I1, I2> Propagator<E> for IntArrayMinimumBounds<I1, I2>
 where
 	E: ReasoningEngine,
@@ -148,7 +212,43 @@ mod tests {
 	use itertools::Itertools;
 	use tracing_test::traced_test;
 
-	use crate::model::Model;
+	use crate::{model::Model, tests::assert_implied_constraint};
+
+	#[test]
+	#[traced_test]
+	fn test_implied_maximum() {
+		for [a, b, m] in [[0..=2, 1..=3, 0..=3], [3..=3, 1..=1, 2..=3]] {
+			assert_implied_constraint(
+				&[a, b, m],
+				|prb, r, x| prb.maximum([x[0], x[1]]).result(x[2]).implied_by(r).post(),
+				|x| x[0].max(x[1]) == x[2],
+			);
+		}
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_implied_minimum() {
+		// The decisions are undecided, one decision cannot be the minimum, no
+		// decision can be the minimum, and all decisions are fixed.
+		for [a, b, c, m] in [
+			[0..=2, 1..=3, -1..=2, -1..=3],
+			[0..=2, 3..=4, 1..=2, -1..=2],
+			[2..=3, 3..=4, 4..=4, -1..=1],
+			[2..=2, 3..=3, 4..=4, 2..=3],
+		] {
+			assert_implied_constraint(
+				&[a, b, c, m],
+				|prb, r, x| {
+					prb.minimum([x[0], x[1], x[2]])
+						.result(x[3])
+						.implied_by(r)
+						.post()
+				},
+				|x| x[..3].iter().min() == Some(&x[3]),
+			);
+		}
+	}
 
 	#[test]
 	#[traced_test]

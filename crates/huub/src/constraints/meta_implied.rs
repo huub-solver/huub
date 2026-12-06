@@ -93,6 +93,12 @@
 //! This happens if a reason of the propagator relies on more than the literals
 //! it contains, or if a condition cannot be resolved.
 //!
+//! Some constraints post clauses next to their propagator (e.g., that the
+//! denominator of a division is not zero). The implied version of such a
+//! constraint adds `!r` to each of these clauses. In check mode, the domains
+//! can thus contain values that these clauses would remove, and the wrapped
+//! propagator must stay correct for these values.
+//!
 //! # Model constraints
 //!
 //! In the model layer, [`Implied`] is a [`Constraint`] for every model
@@ -116,12 +122,14 @@ use crate::{
 	DeepClone, IntSet, IntVal,
 	actions::{
 		BoolAnalyzeActions, BoolInitActions, BoolInspectionActions, BoolPropagationActions,
-		DecisionActions, DeferReasonActions, IntDecisionActions, IntEvent, IntInspectionActions,
-		IntPropagationActions, PostingActions, PropagationActions, PropagationContext,
-		ReasonActions, ReasoningContext, ReasoningEngine, SimplificationActions, Trailed,
-		TrailingActions,
+		DecisionActions, DeferReasonActions, InitActions, IntDecisionActions, IntEvent,
+		IntInspectionActions, IntPropagationActions, PostingActions, PropagationActions,
+		PropagationContext, ReasonActions, ReasoningContext, ReasoningEngine,
+		SimplificationActions, Trailed, TrailingActions,
 	},
-	constraints::{BoolSolverActions, Conflict, Constraint, Propagator, SimplificationStatus},
+	constraints::{
+		BoolSolverActions, Conflict, Constraint, NO_REASON, Propagator, SimplificationStatus,
+	},
 	helpers::bytes::Bytes,
 	lower::{LoweringContext, LoweringError},
 	model::{self, Model, SimplificationContext},
@@ -156,9 +164,9 @@ struct FailedChange<A> {
 #[derive(Clone, Debug, DeepClone)]
 pub struct Implied<P, B> {
 	/// The Boolean decision that implies the constraint.
-	implication: B,
+	pub(crate) implication: B,
 	/// The propagator enforcing the constraint when `implication` is `true`.
-	propagator: P,
+	pub(crate) propagator: P,
 }
 
 /// A model constraint whose half reification is given by [`Implied`].
@@ -332,6 +340,16 @@ fn prev_value(domain: &RangeList<IntVal>, val: IntVal) -> Option<IntVal> {
 		.rev()
 		.find(|r| *r.start() <= val)
 		.map(|r| val.min(*r.end()))
+}
+
+/// Fix `implication` to `false`, because the constraint that it implies is
+/// violated, and return [`SimplificationStatus::Subsumed`].
+pub(crate) fn refute(
+	ctx: &mut SimplificationContext<'_>,
+	implication: model::View<bool>,
+) -> Result<SimplificationStatus, Conflict<model::View<bool>>> {
+	implication.fix(ctx, false, NO_REASON)?;
+	Ok(SimplificationStatus::Subsumed)
 }
 
 /// The literal given to [`Propagator::explain`] for a failed change that
@@ -654,6 +672,10 @@ where
 	fn initialize(&mut self, ctx: &mut InitializationContext<'_>) {
 		Propagator::<ImpliedEngine<'_, Engine>>::initialize(&mut self.propagator, ctx);
 		self.implication.enqueue_when_fixed(ctx);
+		// The check is run at the root, so that a conflict that follows from
+		// the root alone propagates `!r` at the root, where it needs no
+		// reason.
+		ctx.enqueue_now(true);
 	}
 
 	#[tracing::instrument(name = "implied", target = "solver", level = "trace", skip(self, ctx))]
@@ -685,6 +707,18 @@ where
 				target: "solver",
 				?conditions,
 				"discarded implied conflict with conditions that do not hold"
+			);
+			return Ok(());
+		}
+		// A literal without a reason can only be propagated at the root. An
+		// empty reason means that the conflict follows from the root alone,
+		// which the check at the root missed (e.g., because check mode is not
+		// complete). The constraint is then still enforced if `r` becomes
+		// `true`, so the conflict is discarded.
+		if conditions.is_empty() && ctx.state.trail.decision_level() > 0 {
+			tracing::debug!(
+				target: "solver",
+				"discarded implied conflict with an empty reason above the root"
 			);
 			return Ok(());
 		}

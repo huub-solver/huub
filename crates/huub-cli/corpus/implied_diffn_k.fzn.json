@@ -1,0 +1,17 @@
+{
+  "variables": {
+    "p" : { "type" : "int", "domain" : [[0, 2]] },
+    "q" : { "type" : "int", "domain" : [[0, 2]] },
+    "w" : { "type" : "int", "domain" : [[0, 1]] },
+    "b" : { "type" : "bool" }
+  },
+  "arrays": {
+
+  },
+  "constraints": [
+    { "id" : "huub_diffn_k_int_imp", "args" : [[0, 0, "p", "q"], [2, 2, "w", 1], 2, "b"]}
+  ],
+  "output": ["p", "q", "w", "b"],
+  "solve": { "method" : "satisfy" },
+  "version": "1.0"
+}

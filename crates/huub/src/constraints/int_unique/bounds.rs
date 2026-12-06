@@ -10,7 +10,7 @@ use std::cmp;
 use crate::{
 	DeepClone, IntVal,
 	actions::{InitActions, IntPropCond, PostingActions, ReasoningEngine},
-	constraints::{IntSolverActions, Propagator},
+	constraints::{IntSolverActions, Propagator, meta_implied::ImpliedPropagator},
 	solver::{IntLitMeaning, engine::Engine, queue::PriorityLevel},
 };
 
@@ -340,6 +340,12 @@ impl<I> IntUniqueBounds<I> {
 		}
 		self.bounds[self.num_bounds + 1] = self.bounds[self.num_bounds] + 2; // Dummy
 	}
+}
+
+impl<I> ImpliedPropagator for IntUniqueBounds<I> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
 }
 
 impl<E, I> Propagator<E> for IntUniqueBounds<I>

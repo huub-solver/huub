@@ -1,0 +1,17 @@
+{
+  "variables": {
+    "X_INTRODUCED_17_" : { "type" : "int", "domain" : [[0, 2]] },
+    "X_INTRODUCED_18_" : { "type" : "int", "domain" : [[0, 2]] },
+    "X_INTRODUCED_19_" : { "type" : "int", "domain" : [[0, 2]] },
+    "b" : { "type" : "bool" }
+  },
+  "arrays": {
+    "X_INTRODUCED_16_" : { "a": ["X_INTRODUCED_17_", "X_INTRODUCED_18_", "X_INTRODUCED_19_"] }
+  },
+  "constraints": [
+    { "id" : "huub_subcircuit_imp", "args" : ["X_INTRODUCED_16_", 0, "b"]}
+  ],
+  "output": ["b", "X_INTRODUCED_16_"],
+  "solve": { "method" : "satisfy" },
+  "version": "1.0"
+}

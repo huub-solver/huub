@@ -193,6 +193,17 @@ impl Resolved<View<IntVal>> {
 				let x = View::<IntVal>(x);
 				return x.fix(ctx, y, NO_REASON);
 			}
+			(Linear(lin_x), Linear(lin_y)) if lin_x.var == lin_y.var => {
+				// An alias of a decision to itself would create a cycle, so
+				// `a * x + b = c * x + d` is solved as `(a - c) * x = d - b`.
+				// The views are not equal, so `a = c` implies `b != d`.
+				let scale = lin_x.scale.get() - lin_y.scale.get();
+				let offset = lin_y.offset - lin_x.offset;
+				if scale == 0 || offset % scale != 0 {
+					return Err(ctx.declare_conflict(NO_REASON));
+				}
+				return Resolved(lin_x.var).fix(ctx, offset / scale, NO_REASON);
+			}
 			(Linear(lin_x), Linear(lin_y)) => {
 				// Decide which variable to redefine based on the other.
 				let can_define_x = lin_y.scale.get() % lin_x.scale.get() == 0
