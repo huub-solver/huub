@@ -1,0 +1,15 @@
+{
+  "variables": {
+    "x" : { "type" : "int", "domain" : [[0, 4]] },
+    "b" : { "type" : "bool" }
+  },
+  "arrays": {
+
+  },
+  "constraints": [
+    { "id" : "set_in_imp", "args" : ["x", { "set" : [[0, 0], [2, 3]]}, "b"]}
+  ],
+  "output": ["x", "b"],
+  "solve": { "method" : "satisfy" },
+  "version": "1.0"
+}

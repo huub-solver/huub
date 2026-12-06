@@ -17,6 +17,7 @@ pub mod int_set_contains;
 pub mod int_table;
 pub mod int_unique;
 pub mod int_value_precede;
+pub mod meta_implied;
 
 use std::{
 	any::Any,
@@ -25,7 +26,7 @@ use std::{
 	slice,
 };
 
-use pindakaas::solver::propagation::ClauseBuilder;
+use pindakaas::{Lit as RawLit, solver::propagation::ClauseBuilder};
 
 use crate::{
 	DeepClone, DynDeepClone, IntVal,
@@ -396,19 +397,35 @@ impl Conflict<solver::Decision<bool>> {
 		actions: &mut State,
 		mut clause: ClauseBuilder<'_>,
 	) {
+		if let Some((head, propagator, data)) = self.extend_clause(&mut clause) {
+			let mut explanation = EngineReasonSink(clause);
+			props[propagator as usize].explain(actions, head, data, &mut explanation);
+		}
+	}
+
+	/// Write the literals of the conflict's clause that are known without an
+	/// explanation into `clause`.
+	///
+	/// A ready conflict writes its whole clause and returns `None`. A deferred
+	/// conflict writes its `subject` (if any), and returns the literal to
+	/// explain (the `subject`, or `true` for a root conflict), the propagator,
+	/// and the data that compute the rest of the clause.
+	pub(crate) fn extend_clause(
+		&self,
+		clause: &mut impl Extend<RawLit>,
+	) -> Option<(solver::View<bool>, u32, u64)> {
 		match &self.0 {
-			ConflictInner::Clause(lits) => clause.extend(lits.iter().map(|lit| lit.0)),
+			ConflictInner::Clause(lits) => {
+				clause.extend(lits.iter().map(|lit| lit.0));
+				None
+			}
 			&ConflictInner::Deferred {
 				subject,
 				propagator,
 				data,
 			} => {
-				if let Some(subject) = subject {
-					clause.push(subject.0);
-				}
-				let mut explanation = EngineReasonSink(clause);
-				let head = subject.map(|s| s.into()).unwrap_or(true.into());
-				props[propagator as usize].explain(actions, head, data, &mut explanation);
+				clause.extend(subject.map(|lit| lit.0));
+				Some((subject.map_or(true.into(), Into::into), propagator, data))
 			}
 		}
 	}

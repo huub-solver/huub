@@ -1,0 +1,17 @@
+{
+  "variables": {
+    "X_INTRODUCED_16_" : { "type" : "int", "domain" : [[0, 2]] },
+    "X_INTRODUCED_17_" : { "type" : "int", "domain" : [[0, 2]] },
+    "b" : { "type" : "bool" }
+  },
+  "arrays": {
+    "X_INTRODUCED_20_" : { "a": [0, 1, 1, 2, 2, 2] },
+    "x" : { "a": ["X_INTRODUCED_16_", "X_INTRODUCED_17_"] }
+  },
+  "constraints": [
+    { "id" : "huub_table_int_imp", "args" : ["x", "X_INTRODUCED_20_", "b"]}
+  ],
+  "output": ["b", "x"],
+  "solve": { "method" : "satisfy" },
+  "version": "1.0"
+}

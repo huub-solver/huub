@@ -12,7 +12,7 @@ use crate::{
 		int_array_element::{IntArrayElementBounds, IntValArrayElement},
 		int_set_contains::IntSetContainsReif,
 	},
-	model::{Model, view::View},
+	model::{Model, expressions::Proposition, view::View},
 };
 
 /// Helper trait used to create array element constraints for on collections of
@@ -29,12 +29,32 @@ pub trait ElementConstraint: Sized {
 
 	/// Create and post a constraint that enforces that the `result` decision
 	/// variables takes the same value as `array[index]`.
+	///
+	/// If `implied_by` is given, then the constraint, including that `index`
+	/// is within the bounds of `array`, is only enforced if `implied_by` is
+	/// `true`. Otherwise, the domain of `index` is already restricted to the
+	/// bounds of `array`.
 	fn element_constraint(
 		prb: &mut Model,
 		array: Vec<Self>,
 		index: View<IntVal>,
 		result: Self::Result,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>>;
+}
+
+/// Post the constraint `implication -> (0 <= index < len /\ s1 /\ s2 /\
+/// ...)`, where `s1, s2, ...` are the propositions in `selections`.
+fn post_implied_selections(
+	prb: &mut Model,
+	len: usize,
+	index: View<IntVal>,
+	selections: impl IntoIterator<Item = Proposition<View<bool>>>,
+	implication: View<bool>,
+) -> Result<(), Nogood<View<bool>>> {
+	let bounds = [index.geq(0).into(), index.leq(len as IntVal - 1).into()];
+	let formula = Proposition::And(bounds.into_iter().chain(selections).collect());
+	prb.proposition(formula).implied_by(implication).post()
 }
 
 impl ElementConstraint for IntVal {
@@ -55,7 +75,18 @@ impl ElementConstraint for IntVal {
 		array: Vec<Self>,
 		index: View<IntVal>,
 		result: Self::Result,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
+		if let Some(r) = implied_by {
+			// (index = i) -> (result = array[i])
+			let selections = array.iter().enumerate().map(|(i, &v)| {
+				Proposition::Implies(
+					Box::new(index.eq(i as IntVal).into()),
+					Box::new(result.eq(v).into()),
+				)
+			});
+			return post_implied_selections(prb, array.len(), index, selections, r);
+		}
 		let con = IntValArrayElement(IntArrayElementBounds::new(prb, array, index, result));
 		prb.post_constraint(con).map(|_| ())
 	}
@@ -84,9 +115,10 @@ impl ElementConstraint for View<IntVal> {
 		array: Vec<Self>,
 		index: View<IntVal>,
 		result: Self::Result,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		let con = IntArrayElementBounds::new(prb, array, index, result);
-		prb.post_constraint(con).map(|_| ())
+		prb.post_implied(implied_by, con)
 	}
 }
 
@@ -103,7 +135,18 @@ impl ElementConstraint for View<bool> {
 		array: Vec<Self>,
 		index: View<IntVal>,
 		result: Self::Result,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
+		if let Some(r) = implied_by {
+			// (index = i) -> (result <-> array[i])
+			let selections = array.iter().enumerate().map(|(i, &b)| {
+				Proposition::Implies(
+					Box::new(index.eq(i as IntVal).into()),
+					Box::new(Proposition::Equiv(vec![result.into(), b.into()])),
+				)
+			});
+			return post_implied_selections(prb, array.len(), index, selections, r);
+		}
 		prb.post_constraint(Self::Constraint {
 			index,
 			array,
@@ -126,7 +169,17 @@ impl ElementConstraint for bool {
 		array: Vec<Self>,
 		index: View<IntVal>,
 		result: Self::Result,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
+		if let Some(r) = implied_by {
+			// (index = i) -> (result <-> array[i])
+			let selections = array.iter().enumerate().map(|(i, &b)| {
+				let selected: Proposition<View<bool>> = index.eq(i as IntVal).into();
+				let result: Proposition<View<bool>> = if b { result } else { !result }.into();
+				Proposition::Implies(Box::new(selected), Box::new(result))
+			});
+			return post_implied_selections(prb, array.len(), index, selections, r);
+		}
 		// Convert array of boolean values to a set literals of the indices
 		// where the value is true
 		let mut ranges = Vec::new();

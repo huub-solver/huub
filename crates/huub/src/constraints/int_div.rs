@@ -11,16 +11,18 @@ use crate::{
 		PostingActions, ReasoningContext, ReasoningEngine, SimplificationActions,
 	},
 	constraints::{
-		BoolModelActions, Constraint, IntModelActions, IntSolverActions, NO_REASON, Propagator,
-		SimplificationStatus,
+		BoolModelActions, Conflict, Constraint, IntModelActions, IntSolverActions, NO_REASON,
+		Propagator, SimplificationStatus,
+		int_linear::IntLinear,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator, refute},
 	},
 	helpers::{
 		div_ceil,
 		overflow::{DoubleIntVal, OverflowImpossible, OverflowMode, OverflowPossible},
 	},
 	lower::{LoweringContext, LoweringError},
-	model::{expressions::proposition::PropositionConstraint, view::View},
-	solver::{IntLitMeaning, engine::Engine, queue::PriorityLevel},
+	model::{SimplificationContext, expressions::proposition::PropositionConstraint, view::View},
+	solver::{self, BoolView, IntLitMeaning, engine::Engine, queue::PriorityLevel},
 };
 
 /// Bounds propagator for the division of two integer variables.
@@ -225,24 +227,7 @@ impl<I1, I2, I3> IntDivBounds<OverflowPossible, I1, I2, I3> {
 		I3: IntSolverActions<Engine> + Neg + Into<<I3 as Neg>::Output> + IntDecisionActions<E>,
 		<I3 as Neg>::Output: IntSolverActions<Engine>,
 	{
-		// Enforce the consistency of the signs of the three variables.
-		if numerator.min(solver) < 0 || denominator.min(solver) < 0 || result.min(solver) < 0 {
-			let num_pos = numerator.lit(solver, IntLitMeaning::GreaterEq(0));
-			let num_neg = numerator.lit(solver, IntLitMeaning::Less(1));
-			let denom_pos = denominator.lit(solver, IntLitMeaning::GreaterEq(0));
-			let denom_neg = !denom_pos.clone();
-			let res_pos = result.lit(solver, IntLitMeaning::GreaterEq(0));
-			let res_neg = result.lit(solver, IntLitMeaning::Less(1));
-
-			// num >= 0 /\ denom > 0 => res >= 0
-			solver.add_clause([!num_pos.clone(), !denom_pos.clone(), res_pos.clone()])?;
-			// num <= 0 /\ denom < 0 => res >= 0
-			solver.add_clause([!num_neg.clone(), !denom_neg.clone(), res_pos])?;
-			// num >= 0 /\ denom < 0 => res <= 0
-			solver.add_clause([!num_pos, !denom_neg, res_neg.clone()])?;
-			// num <= 0 /\ denom > 0 => res <= 0
-			solver.add_clause([!num_neg, !denom_pos, res_neg])?;
-		}
+		Self::post_clauses(solver, &numerator, &denominator, &result, None)?;
 
 		if Self::can_overflow(solver, &numerator, &denominator, &result) {
 			solver.add_propagator(Box::new(IntDivBounds::<OverflowPossible, _, _, _> {
@@ -260,6 +245,102 @@ impl<I1, I2, I3> IntDivBounds<OverflowPossible, I1, I2, I3> {
 			}));
 		}
 
+		Ok(())
+	}
+
+	/// Post the clauses that exclude a zero denominator, and that enforce the
+	/// consistency of the signs of the three decisions.
+	///
+	/// If `guard` is given, then it is added to each clause, so the clauses are
+	/// only enforced if `guard` is `false`.
+	fn post_clauses<E>(
+		solver: &mut E,
+		numerator: &I1,
+		denominator: &I2,
+		result: &I3,
+		guard: Option<E::Atom>,
+	) -> Result<(), E::Conflict>
+	where
+		E: PostingActions + ?Sized,
+		I1: IntDecisionActions<E>,
+		I2: IntDecisionActions<E>,
+		I3: IntDecisionActions<E>,
+	{
+		let (denom_lb, denom_ub) = denominator.bounds(solver);
+		if denom_lb <= 0 && denom_ub >= 0 {
+			let denom_non_zero = denominator.lit(solver, IntLitMeaning::NotEq(0));
+			solver.add_clause(guard.iter().cloned().chain([denom_non_zero]))?;
+		}
+
+		if numerator.min(solver) < 0 || denom_lb < 0 || result.min(solver) < 0 {
+			let num_pos = numerator.lit(solver, IntLitMeaning::GreaterEq(0));
+			let num_neg = numerator.lit(solver, IntLitMeaning::Less(1));
+			let denom_pos = denominator.lit(solver, IntLitMeaning::GreaterEq(0));
+			let denom_neg = !denom_pos.clone();
+			let res_pos = result.lit(solver, IntLitMeaning::GreaterEq(0));
+			let res_neg = result.lit(solver, IntLitMeaning::Less(1));
+			let clauses = [
+				// num >= 0 /\ denom > 0 => res >= 0
+				[!num_pos.clone(), !denom_pos.clone(), res_pos.clone()],
+				// num <= 0 /\ denom < 0 => res >= 0
+				[!num_neg.clone(), !denom_neg.clone(), res_pos],
+				// num >= 0 /\ denom < 0 => res <= 0
+				[!num_pos, !denom_neg, res_neg.clone()],
+				// num <= 0 /\ denom > 0 => res <= 0
+				[!num_neg, !denom_pos, res_neg],
+			];
+			for clause in clauses {
+				solver.add_clause(guard.iter().cloned().chain(clause))?;
+			}
+		}
+		Ok(())
+	}
+}
+
+impl
+	IntDivBounds<OverflowPossible, solver::View<IntVal>, solver::View<IntVal>, solver::View<IntVal>>
+{
+	/// Create a new [`IntDivBounds`] propagator that is enforced only when
+	/// `implication` holds, and post it in the solver.
+	///
+	/// The propagator is wrapped in [`Implied`]. The clauses
+	/// that [`IntDivBounds::post`] adds are only enforced if `implication`
+	/// holds.
+	pub(crate) fn post_implied<E>(
+		solver: &mut E,
+		numerator: solver::View<IntVal>,
+		denominator: solver::View<IntVal>,
+		result: solver::View<IntVal>,
+		implication: solver::View<bool>,
+	) -> Result<(), E::Conflict>
+	where
+		E: PostingActions + ReasoningContext<Atom = solver::View<bool>> + ?Sized,
+		solver::View<IntVal>: IntDecisionActions<E>,
+	{
+		let guard = match implication.0 {
+			BoolView::Const(false) => return Ok(()),
+			BoolView::Const(true) => None,
+			BoolView::Lit(_) => Some(!implication),
+		};
+		Self::post_clauses(solver, &numerator, &denominator, &result, guard)?;
+
+		if Self::can_overflow(solver, &numerator, &denominator, &result) {
+			let propagator = IntDivBounds::<OverflowPossible, _, _, _> {
+				numerator,
+				denominator,
+				result,
+				overflow_mode: PhantomData,
+			};
+			Implied::post(solver, implication, propagator);
+		} else {
+			let propagator = IntDivBounds::<OverflowImpossible, _, _, _> {
+				numerator,
+				denominator,
+				result,
+				overflow_mode: PhantomData,
+			};
+			Implied::post(solver, implication, propagator);
+		}
 		Ok(())
 	}
 }
@@ -331,6 +412,68 @@ where
 	}
 }
 
+impl<OM: OverflowMode> ImpliedConstraint
+	for IntDivBounds<OM, View<IntVal>, View<IntVal>, View<IntVal>>
+{
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: View<bool>,
+	) -> Result<SimplificationStatus, Conflict<View<bool>>> {
+		let IntDivBounds {
+			numerator,
+			denominator,
+			result,
+			..
+		} = *self;
+		let rewritten = match (numerator.val(ctx), denominator.val(ctx), result.val(ctx)) {
+			(_, Some(0), _) => return refute(ctx, implication),
+			(Some(n), Some(d), Some(r)) => {
+				return if n.checked_div(d) == Some(r) {
+					Ok(SimplificationStatus::Subsumed)
+				} else {
+					refute(ctx, implication)
+				};
+			}
+			// Division by 1 or -1 is multiplication by the denominator.
+			(_, Some(d @ (1 | -1)), _) => {
+				IntLinear::post_implied_eq(ctx, &[(numerator, d), (result, -1)], 0, implication)
+			}
+			_ => false,
+		};
+		Ok(if rewritten {
+			SimplificationStatus::Subsumed
+		} else {
+			SimplificationStatus::NoFixpoint
+		})
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let IntDivBounds {
+			numerator,
+			denominator,
+			result,
+			..
+		} = *self;
+		let numerator = slv.solver_view(numerator);
+		let denominator = slv.solver_view(denominator);
+		let result = slv.solver_view(result);
+		IntDivBounds::post_implied(slv, numerator, denominator, result, implication)?;
+		Ok(())
+	}
+}
+
+impl<OM: OverflowMode, I1, I2, I3> ImpliedPropagator for IntDivBounds<OM, I1, I2, I3> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
+}
+
 impl<OM, E, I1, I2, I3> Propagator<E> for IntDivBounds<OM, I1, I2, I3>
 where
 	OM: OverflowMode,
@@ -358,8 +501,10 @@ where
 	)]
 	fn propagate(&mut self, ctx: &mut E::PropagationContext<'_>) -> Result<(), E::Conflict> {
 		let (denom_lb, denom_ub) = self.denominator.bounds(ctx);
-		if denom_lb < 0 && denom_ub > 0 {
-			// Wait until the sign of the denominator is known.
+		if denom_lb <= 0 && denom_ub >= 0 {
+			// Wait until the sign of the denominator is known, and zero is
+			// excluded. Zero is only excluded by a clause, which in check mode
+			// of [`Implied`] does not hold.
 			return Ok(());
 		}
 
@@ -411,7 +556,29 @@ mod tests {
 		constraints::int_div::IntDivBounds,
 		model::Model,
 		solver::{LiteralStrategy, Solver},
+		tests::assert_implied_constraint,
 	};
+
+	#[test]
+	#[traced_test]
+	fn test_implied_int_div() {
+		// The decisions are undecided, the denominator is fixed to zero, to
+		// one, and to minus one, and all decisions are fixed.
+		for [n, d, r] in [
+			[-3..=3, -2..=2, -3..=3],
+			[-2..=2, 0..=0, -2..=2],
+			[-2..=2, 1..=1, -2..=2],
+			[-2..=2, -1..=-1, -2..=2],
+			[3..=3, 2..=2, 1..=1],
+			[3..=3, 2..=2, 2..=2],
+		] {
+			assert_implied_constraint(
+				&[n, d, r],
+				|prb, r, x| prb.div(x[0], x[1]).result(x[2]).implied_by(r).post(),
+				|x| x[1] != 0 && x[0] / x[1] == x[2],
+			);
+		}
+	}
 
 	#[test]
 	#[traced_test]

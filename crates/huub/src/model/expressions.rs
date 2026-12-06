@@ -14,7 +14,7 @@ use std::{cmp, marker::PhantomData, num::NonZero};
 use bon::bon;
 use itertools::{Itertools, MinMaxResult, iproduct};
 pub use pindakaas::constraint::propositional_logic::Formula as Proposition;
-use rangelist::RangeList;
+use rangelist::{IntervalIterator, RangeList};
 
 pub use crate::model::expressions::{
 	element::ElementConstraint, linear::IntLinearExp, proposition::PropositionConstraint,
@@ -41,28 +41,86 @@ use crate::{
 		int_table::IntTable,
 		int_unique::{IntUnique, IntUniqueBounds, IntUniqueValue},
 		int_value_precede::{IntSeqPrecedeChainBounds, IntValuePrecedeChainValue},
+		meta_implied::{Implied, ImpliedConstraint},
 	},
 	helpers::overflow::{OverflowImpossible, OverflowPossible},
 	model::{Model, View, expressions::linear::Comparator, view::integer::IntView},
 };
+
+impl Model {
+	/// Post the constraint of `propagator`, implied by `implied_by` if it is
+	/// given.
+	fn post_implied<P>(
+		&mut self,
+		implied_by: Option<View<bool>>,
+		propagator: P,
+	) -> Result<(), Nogood<View<bool>>>
+	where
+		P: ImpliedConstraint,
+	{
+		match implied_by {
+			None => self.post_constraint(propagator),
+			Some(r) => self.post_constraint(Implied::new(r, propagator)),
+		}
+		.map(|_| ())
+	}
+
+	/// Post the constraint that enforces that the first occurrence of each
+	/// value in `values` among `vars` happens in the order of `values`, if
+	/// `implication` is `true`.
+	///
+	/// For each pair of consecutive values `s` and `t`, a Boolean decision
+	/// `seen[i]` is defined to be `true` if-and-only-if `s` occurs in
+	/// `vars[..i]`. The clause `!implication \/ vars[i] != t \/ seen[i]` then
+	/// enforces that `s` occurs before `t`.
+	fn post_implied_value_precede(
+		&mut self,
+		vars: &[View<IntVal>],
+		values: &[IntVal],
+		implication: View<bool>,
+	) -> Result<(), Nogood<View<bool>>> {
+		for (&s, &t) in values.iter().tuple_windows() {
+			let mut seen: View<bool> = false.into();
+			for (i, &var) in vars.iter().enumerate() {
+				let clause = Proposition::Or(vec![
+					(!implication).into(),
+					(!var.eq(t)).into(),
+					seen.into(),
+				]);
+				self.proposition(clause).post()?;
+				if i + 1 < vars.len() {
+					let next = self.new_bool_decision();
+					let def = Proposition::Or(vec![seen.into(), var.eq(s).into()]);
+					self.proposition(def).reified_by(next).post()?;
+					seen = next;
+				}
+			}
+		}
+		Ok(())
+	}
+}
 
 #[bon]
 impl Model {
 	/// Create a constraint that enforces that the second integer decision
 	/// decision variable takes the absolute value of the first integer decision
 	/// decision variable.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn abs(
 		&mut self,
 		#[builder(into, start_fn)] origin: View<IntVal>,
 		#[builder(into)] result: View<IntVal>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
-		self.post_constraint(IntAbsBounds {
+		let propagator = IntAbsBounds {
 			origin,
 			abs: result,
 			origin_positive: origin.geq(0),
-		})
-		.map(|_| ())
+		};
+		self.post_implied(implied_by, propagator)
 	}
 
 	/// Create a `circuit` constraint that enforces that the values of the given
@@ -71,6 +129,11 @@ impl Model {
 	/// With `subcircuit` set (the `subcircuit` variant), every node not on the
 	/// cycle takes itself as successor (a self-loop) instead of every node
 	/// having to lie on a single Hamiltonian cycle.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`. The implied constraint then only uses the
+	/// `scc` propagator, and the bounds consistent propagator for the distinct
+	/// successors.
 	#[builder(finish_fn = post)]
 	pub fn circuit(
 		&mut self,
@@ -79,58 +142,59 @@ impl Model {
 		#[builder(default = false)] subcircuit: bool,
 		no_cycle_propagation: Option<bool>,
 		scc_propagation: Option<bool>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		let vars: Vec<View<IntVal>> = vars.into_iter().map_into().collect();
-		match vars[..] {
-			[x] => return x.fix(self, offset, NO_REASON),
-			[] => return Ok(()),
+		match (&vars[..], implied_by) {
+			([], _) => return Ok(()),
+			([x], None) => return x.fix(self, offset, NO_REASON),
+			([x], Some(r)) => return self.linear(*x).eq(offset).implied_by(r).post(),
 			_ => {}
 		}
 		// Post a model-level `IntUnique` since all successor values must be
 		// distinct (a permutation for `circuit`, a partial permutation for
 		// `subcircuit`).
-		self.post_constraint(IntUnique {
-			bounds_prop: IntUniqueBounds::new(vars.clone()),
-			value_prop: IntUniqueValue::new(vars.clone()),
-			bounds_propagation: Some(false),
-			value_propagation: Some(false),
-			domain_propagation: Some(true),
-		})?;
+		self.post_implied(
+			implied_by,
+			IntUnique {
+				bounds_prop: IntUniqueBounds::new(vars.clone()),
+				value_prop: IntUniqueValue::new(vars.clone()),
+				bounds_propagation: Some(false),
+				value_propagation: Some(false),
+				domain_propagation: Some(true),
+			},
+		)?;
 		if subcircuit {
-			self.post_constraint(Circuit::<true>::new(
-				vars,
-				offset,
-				no_cycle_propagation,
-				scc_propagation,
-			))
-			.map(|_| ())
+			let circuit = Circuit::<true>::new(vars, offset, no_cycle_propagation, scc_propagation);
+			self.post_implied(implied_by, circuit)
 		} else {
-			self.post_constraint(Circuit::<false>::new(
-				vars,
-				offset,
-				no_cycle_propagation,
-				scc_propagation,
-			))
-			.map(|_| ())
+			let circuit =
+				Circuit::<false>::new(vars, offset, no_cycle_propagation, scc_propagation);
+			self.post_implied(implied_by, circuit)
 		}
 	}
 
 	/// Create constraint that enforces that the given Boolean decision variable
 	/// takes the value `true` if-and-only-if an integer decision variable is in
 	/// a given set.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`. A `result` of `true` then enforces that
+	/// the integer decision variable is in the set if `implied_by` is `true`.
 	#[builder(finish_fn = post)]
 	pub fn contains(
 		&mut self,
 		#[builder(start_fn, into)] collection: IntSet,
 		#[builder(into)] member: View<IntVal>,
 		#[builder(into)] result: View<bool>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
-		self.post_constraint(IntSetContainsReif {
+		let propagator = IntSetContainsReif {
 			var: member,
 			set: collection,
 			reif: result,
-		})
-		.map(|_| ())
+		};
+		self.post_implied(implied_by, propagator)
 	}
 
 	/// Create a constraint that enforces that the given a list of integer
@@ -161,6 +225,9 @@ impl Model {
 	/// These select the reasoning used during solving only. Simplification
 	/// within the [`Model`] always uses every phase, so disabling one does not
 	/// widen the domains that the model itself reports.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn cumulative(
 		&mut self,
@@ -171,6 +238,7 @@ impl Model {
 		energy_overload_checking: Option<bool>,
 		edge_finding_propagation: Option<bool>,
 		opportunistic_edge_finding_propagation: Option<bool>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		let start_times: Vec<View<IntVal>> = start_times.into_iter().map_into().collect();
 		let durations: Vec<View<IntVal>> = durations.into_iter().map_into().collect();
@@ -189,14 +257,14 @@ impl Model {
 		);
 		let propagator =
 			CumulativePropagator::new(start_times, durations, usages, capacity, true, true, true);
-		self.post_constraint(Cumulative {
+		let constraint = Cumulative {
 			propagator,
 			energy_overload_checking,
 			edge_finding_propagation,
 			opportunistic_edge_finding_propagation,
 			strengthened: false,
-		})
-		.map(|_| ())
+		};
+		self.post_implied(implied_by, constraint)
 	}
 
 	/// Create a constraint that enforces that the given a list of integer
@@ -206,6 +274,9 @@ impl Model {
 	///
 	/// Note that this constraint is strict, meaning that tasks with a zero
 	/// duration cannot occur during another task.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn disjunctive(
 		&mut self,
@@ -214,6 +285,7 @@ impl Model {
 		edge_finding_propagation: Option<bool>,
 		not_last_propagation: Option<bool>,
 		detectable_precedence_propagation: Option<bool>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		assert_eq!(
 			start_times.len(),
@@ -225,58 +297,79 @@ impl Model {
 			"disjunctive cannot be given any negative durations."
 		);
 		let propagator = DisjunctivePropagator::new(self, start_times, durations, true, true, true);
-		self.post_constraint(Disjunctive {
+		let constraint = Disjunctive {
 			propagator,
 			edge_finding_propagation,
 			not_last_propagation,
 			detectable_precedence_propagation,
-		})
-		.map(|_| ())
+		};
+		self.post_implied(implied_by, constraint)
 	}
 
 	/// Create a constraint that enforces that a numerator integer decision
 	/// variable divided by a denominator integer decision variable is equal to
 	/// a result integer decision variable.
+	///
+	/// If `implied_by` is given, then the constraint, including that the
+	/// denominator is not zero, is only enforced if the given Boolean view is
+	/// `true`.
 	#[builder(finish_fn = post)]
 	pub fn div(
 		&mut self,
 		#[builder(into, start_fn)] numerator: View<IntVal>,
 		#[builder(into, start_fn)] denominator: View<IntVal>,
 		#[builder(into)] result: View<IntVal>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		if IntDivBounds::can_overflow(self, &numerator, &denominator, &result) {
-			self.post_constraint(IntDivBounds::<OverflowPossible, _, _, _> {
+			let propagator = IntDivBounds::<OverflowPossible, _, _, _> {
 				numerator,
 				denominator,
 				result,
 				overflow_mode: PhantomData,
-			})
-			.map(|_| ())
+			};
+			self.post_implied(implied_by, propagator)
 		} else {
-			self.post_constraint(IntDivBounds::<OverflowImpossible, _, _, _> {
+			let propagator = IntDivBounds::<OverflowImpossible, _, _, _> {
 				numerator,
 				denominator,
 				result,
 				overflow_mode: PhantomData,
-			})
-			.map(|_| ())
+			};
+			self.post_implied(implied_by, propagator)
 		}
 	}
 
 	/// Create a constraint that enforces that a result decision variable takes
 	/// the value equal the element of the given array at the given index
 	/// decision variable.
+	///
+	/// If `implied_by` is given, then the constraint, including that the index
+	/// is within the bounds of the array, is only enforced if the given Boolean
+	/// view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn element<E: ElementConstraint>(
 		&mut self,
 		#[builder(start_fn)] array: Vec<E>,
 		#[builder(getter(name = index_internal, vis = ""), into)] index: View<IntVal>,
 		result: <E as ElementConstraint>::Result,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
-		// Restrict the index to the array bounds, which not every
-		// implementation (e.g. `IntSetContainsReif`) enforces itself.
-		index.restrict_domain(self, &(0..=array.len() as IntVal - 1).into(), NO_REASON)?;
-		<E as ElementConstraint>::element_constraint(self, array, index, result)
+		let bounds: IntSet = (0..=array.len() as IntVal - 1).into();
+		match implied_by {
+			// Restrict the index to the array bounds, which not every
+			// implementation (e.g. `IntSetContainsReif`) enforces itself.
+			None => index.restrict_domain(self, &bounds, NO_REASON)?,
+			// If no index selects an element, then the constraint is violated.
+			Some(r)
+				if IntervalIterator::intersect::<_, IntSet>(&index.domain(self), &bounds)
+					.is_empty() =>
+			{
+				return r.fix(self, false, NO_REASON);
+			}
+			Some(_) => {}
+		}
+		<E as ElementConstraint>::element_constraint(self, array, index, result, implied_by)
 	}
 
 	/// Create a linear equation constraint.
@@ -412,58 +505,71 @@ impl Model {
 	}
 
 	/// Create a constraint that enforces that an integer decision variable
-	/// takes the minimum value of an array of integer decision variables.
+	/// takes the maximum value of an array of integer decision variables.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn maximum(
 		&mut self,
 		#[builder(start_fn)] vars: impl IntoIterator<Item = View<IntVal>>,
 		#[builder(into)] result: View<IntVal>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		self.minimum(vars.into_iter().map(|v| -v))
 			.result(-result)
+			.maybe_implied_by(implied_by)
 			.post()
 	}
 
 	/// Create a constraint that enforces that an integer decision variable
 	/// takes the minimum value of an array of integer decision variables.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn minimum(
 		&mut self,
 		#[builder(start_fn)] vars: impl IntoIterator<Item = View<IntVal>>,
 		#[builder(into)] result: View<IntVal>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
-		self.post_constraint(IntArrayMinimumBounds {
+		let propagator = IntArrayMinimumBounds {
 			vars: vars.into_iter().collect(),
 			min: result,
-		})
-		.map(|_| ())
+		};
+		self.post_implied(implied_by, propagator)
 	}
 
 	/// Create a constraint that enforces that the product of the two integer
 	/// decision variables is equal to a third.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn mul(
 		&mut self,
 		#[builder(start_fn)] factor1: View<IntVal>,
 		#[builder(start_fn)] factor2: View<IntVal>,
 		result: View<IntVal>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		if IntMulBounds::<_, _, _, View<IntVal>>::can_overflow(self, &factor1, &factor2) {
-			self.post_constraint(IntMulBounds::<OverflowPossible, _, _, _> {
+			let propagator = IntMulBounds::<OverflowPossible, _, _, _> {
 				factor1,
 				factor2,
 				product: result,
 				overflow_mode: PhantomData,
-			})
-			.map(|_| ())
+			};
+			self.post_implied(implied_by, propagator)
 		} else {
-			self.post_constraint(IntMulBounds::<OverflowImpossible, _, _, _> {
+			let propagator = IntMulBounds::<OverflowImpossible, _, _, _> {
 				factor1,
 				factor2,
 				product: result,
 				overflow_mode: PhantomData,
-			})
-			.map(|_| ())
+			};
+			self.post_implied(implied_by, propagator)
 		}
 	}
 
@@ -487,48 +593,57 @@ impl Model {
 	/// Specifically, the number of objects (outer `Vec` length) must be the
 	/// same, and the number of dimensions (inner `Vec` length) must be the
 	/// same for all objects.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn no_overlap(
 		&mut self,
 		origins: Vec<Vec<View<IntVal>>>,
 		sizes: Vec<Vec<View<IntVal>>>,
 		#[builder(default = true)] strict: bool,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		if strict {
 			let prop = IntNoOverlapSweep::<true, _, _>::new(self, origins, sizes);
-			self.post_constraint(prop).map(|_| ())
+			self.post_implied(implied_by, prop)
 		} else {
 			let prop = IntNoOverlapSweep::<false, _, _>::new(self, origins, sizes);
-			self.post_constraint(prop).map(|_| ())
+			self.post_implied(implied_by, prop)
 		}
 	}
 
 	/// Create a constraint that enforces that a base integer decision variable
 	/// exponentiation by an exponent integer decision variable is equal to a
 	/// result integer decision variable.
+	///
+	/// If `implied_by` is given, then the constraint, including that the base
+	/// is not zero if the exponent is negative, is only enforced if the given
+	/// Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn pow(
 		&mut self,
 		#[builder(start_fn, into)] base: View<IntVal>,
 		#[builder(start_fn, into)] exponent: View<IntVal>,
 		#[builder(into)] result: View<IntVal>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		if IntPowBounds::<_, _, _, View<IntVal>>::can_overflow(self, &base, &exponent) {
-			self.post_constraint(IntPowBounds::<OverflowPossible, _, _, _> {
+			let propagator = IntPowBounds::<OverflowPossible, _, _, _> {
 				base,
 				exponent,
 				result,
 				overflow_mode: PhantomData,
-			})
-			.map(|_| ())
+			};
+			self.post_implied(implied_by, propagator)
 		} else {
-			self.post_constraint(IntPowBounds::<OverflowImpossible, _, _, _> {
+			let propagator = IntPowBounds::<OverflowImpossible, _, _, _> {
 				base,
 				exponent,
 				result,
 				overflow_mode: PhantomData,
-			})
-			.map(|_| ())
+			};
+			self.post_implied(implied_by, propagator)
 		}
 	}
 
@@ -556,11 +671,15 @@ impl Model {
 	/// Create a `table` constraint that enforces that given list of integer
 	/// views take their values according to one of the given lists of integer
 	/// values.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`.
 	#[builder(finish_fn = post)]
 	pub fn table(
 		&mut self,
 		#[builder(start_fn)] vars: impl IntoIterator<Item = View<IntVal>>,
 		values: impl IntoIterator<Item = Vec<IntVal>>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		let vars: Vec<_> = vars.into_iter().collect();
 		let table: Vec<_> = values.into_iter().collect();
@@ -568,11 +687,15 @@ impl Model {
 			table.iter().all(|tup| tup.len() == vars.len()),
 			"The number of values in each row of the table must be equal to the number of decision variables."
 		);
-		self.post_constraint(IntTable { vars, table }).map(|_| ())
+		self.post_implied(implied_by, IntTable { vars, table })
 	}
 
 	/// Create a constraint that enforces that all the given integer decisions
 	/// take different values.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`. The implied constraint then only uses
+	/// bounds consistent propagation.
 	///
 	/// ```
 	/// # use huub::{
@@ -609,16 +732,17 @@ impl Model {
 		bounds_propagation: Option<bool>,
 		value_propagation: Option<bool>,
 		domain_propagation: Option<bool>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		let vars: Vec<_> = vars.into_iter().map_into().collect();
-		self.post_constraint(IntUnique {
+		let propagator = IntUnique {
 			bounds_prop: IntUniqueBounds::new(vars.clone()),
 			value_prop: IntUniqueValue::new(vars),
 			bounds_propagation,
 			value_propagation,
 			domain_propagation,
-		})
-		.map(|_| ())
+		};
+		self.post_implied(implied_by, propagator)
 	}
 
 	/// Create a value precede (chain) constraint that enforces that the first
@@ -628,12 +752,17 @@ impl Model {
 	/// If no values are explicitly provided, then the values are assumed to be
 	/// consecutive integers starting from 1. This variant of the constraint is
 	/// sometimes referred to as a sequential precede chain constraint.
+	///
+	/// If `implied_by` is given, then the constraint is only enforced if the
+	/// given Boolean view is `true`. The implied constraint is then encoded
+	/// using clauses, and it does not use a propagator.
 	#[builder(finish_fn = post)]
 	pub fn value_precede(
 		&mut self,
 		#[builder(start_fn)] vars: impl IntoIterator<Item = View<IntVal>>,
 		#[builder(with = |values: impl IntoIterator<Item = IntVal>| values.into_iter().collect())]
 		values: Option<Vec<IntVal>>,
+		implied_by: Option<View<bool>>,
 	) -> Result<(), Nogood<View<bool>>> {
 		let mut offset = 0;
 		let vars: Vec<_> = vars.into_iter().collect();
@@ -641,6 +770,15 @@ impl Model {
 		// satisfied.
 		if vars.is_empty() {
 			return Ok(());
+		}
+		if let Some(implication) = implied_by {
+			// The values of the sequential precede chain constraint are the
+			// positive values up to the largest value of the decisions.
+			let values = values.unwrap_or_else(|| {
+				let max = vars.iter().map(|v| v.max(self)).max().unwrap();
+				(1..=max).collect()
+			});
+			return self.post_implied_value_precede(&vars, &values, implication);
 		}
 		if let Some(values) = values {
 			// If the list of values doesn't contain at least two values, then

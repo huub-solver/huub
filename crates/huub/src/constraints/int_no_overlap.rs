@@ -19,10 +19,12 @@ use crate::{
 	constraints::{
 		BoxedPropagator, Constraint, IntModelActions, IntSolverActions, Propagator,
 		SimplificationStatus,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator},
 	},
 	helpers::matrix::Matrix,
 	lower::{LoweringContext, LoweringError},
-	solver::{IntLitMeaning, Polarity, engine::Engine, queue::PriorityLevel},
+	model::{self},
+	solver::{self, IntLitMeaning, Polarity, engine::Engine, queue::PriorityLevel},
 };
 
 /// The [`IntNoOverlapSweep`] propagator ensures that a set of k-dimensional
@@ -712,6 +714,45 @@ where
 	}
 }
 
+impl<const STRICT: bool> ImpliedConstraint
+	for IntNoOverlapSweep<STRICT, model::View<IntVal>, model::View<IntVal>>
+{
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let views = |slv: &mut LoweringContext<'_>, m: &Matrix<2, model::View<IntVal>>| {
+			m.row_iter()
+				.map(|row| row.iter().map(|&v| slv.solver_view(v)).collect())
+				.collect::<Vec<Vec<solver::View<IntVal>>>>()
+		};
+		let origin = views(slv, &self.origin);
+		let size = views(slv, &self.size);
+		// Use the specialized version if all sizes are constant, as
+		// [`Self::post`] does.
+		let fixed = size
+			.iter()
+			.map(|row| row.iter().map(|v| v.val(slv)).collect::<Option<Vec<_>>>())
+			.collect::<Option<Vec<_>>>();
+		if let Some(size) = fixed {
+			let propagator = IntNoOverlapSweep::<STRICT, _, IntVal>::new(slv, origin, size);
+			Implied::post(slv, implication, propagator);
+		} else {
+			let propagator = IntNoOverlapSweep::<STRICT, _, _>::new(slv, origin, size);
+			Implied::post(slv, implication, propagator);
+		}
+		Ok(())
+	}
+}
+
+impl<const STRICT: bool, I1, I2> ImpliedPropagator for IntNoOverlapSweep<STRICT, I1, I2> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
+}
+
 impl<const STRICT: bool, E, I1, I2> Propagator<E> for IntNoOverlapSweep<STRICT, I1, I2>
 where
 	E: ReasoningEngine,
@@ -945,7 +986,20 @@ mod tests {
 			Solver, View,
 			branchers::{DecisionSelection, DomainSelection, IntBrancher},
 		},
+		tests::assert_implied_constraint,
 	};
+
+	/// Whether the boxes with origins `o` and sizes `s` do not overlap. If
+	/// `strict` is `false`, then a box with a size of zero overlaps no box.
+	fn apart(o: &[Vec<IntVal>], s: &[Vec<IntVal>], strict: bool) -> bool {
+		(0..o.len()).all(|i| {
+			(0..i).all(|j| {
+				(!strict && (s[i].contains(&0) || s[j].contains(&0)))
+					|| (0..o[i].len())
+						.any(|d| o[i][d] + s[i][d] <= o[j][d] || o[j][d] + s[j][d] <= o[i][d])
+			})
+		})
+	}
 
 	#[test]
 	#[traced_test]
@@ -1185,5 +1239,50 @@ mod tests {
 				.post()
 				.is_err()
 		);
+	}
+
+	#[test]
+	fn test_implied_no_overlap() {
+		for strict in [true, false] {
+			// Two dimensions with fixed sizes, one of which is zero.
+			let sizes: Vec<Vec<IntVal>> = vec![vec![2, 1], vec![1, 2], vec![0, 1]];
+			assert_implied_constraint(
+				&[0..=2, 0..=1, 0..=2, 0..=1, 0..=2, 0..=1],
+				|prb, r, x| {
+					prb.no_overlap()
+						.origins(x.chunks(2).map(<[_]>::to_vec).collect())
+						.sizes(
+							sizes
+								.iter()
+								.map(|row| row.iter().map(|&v| v.into()).collect())
+								.collect(),
+						)
+						.strict(strict)
+						.implied_by(r)
+						.post()
+				},
+				|x| {
+					let o = x.chunks(2).map(<[_]>::to_vec).collect::<Vec<_>>();
+					apart(&o, &sizes, strict)
+				},
+			);
+			// One dimension with sizes that are decisions.
+			assert_implied_constraint(
+				&[0..=3, 0..=3, 0..=3, 0..=2, 0..=2, 1..=2],
+				|prb, r, x| {
+					prb.no_overlap()
+						.origins(x[0..3].iter().map(|&v| vec![v]).collect())
+						.sizes(x[3..6].iter().map(|&v| vec![v]).collect())
+						.strict(strict)
+						.implied_by(r)
+						.post()
+				},
+				|x| {
+					let o = x[0..3].iter().map(|&v| vec![v]).collect::<Vec<_>>();
+					let s = x[3..6].iter().map(|&v| vec![v]).collect::<Vec<_>>();
+					apart(&o, &s, strict)
+				},
+			);
+		}
 	}
 }

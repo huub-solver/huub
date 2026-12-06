@@ -13,10 +13,11 @@ use crate::{
 	},
 	constraints::{
 		Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator},
 	},
 	lower::{LoweringContext, LoweringError},
-	model,
-	solver::{IntLitMeaning, engine::Engine, queue::PriorityLevel},
+	model::{self},
+	solver::{self, IntLitMeaning, engine::Engine, queue::PriorityLevel},
 };
 
 /// Representation of the `disjunctive` constraint within a model.
@@ -189,6 +190,36 @@ impl Disjunctive {
 	}
 }
 
+impl Disjunctive {
+	/// Create the solver propagators for the constraint: one for the start
+	/// times, and one for their symmetric version, which propagates the upper
+	/// bounds.
+	fn solver_propagators(
+		&self,
+		slv: &mut LoweringContext<'_>,
+	) -> [DisjunctivePropagator<solver::View<IntVal>>; 2] {
+		let start_times = self
+			.propagator
+			.start_times
+			.iter()
+			.map(|&v| slv.solver_view(v))
+			.collect_vec();
+		let iter = start_times.iter().zip(self.propagator.durations.iter());
+		let horizon = iter.clone().map(|(v, d)| v.max(slv) + d).max().unwrap();
+		let symmetric_vars: Vec<_> = iter.map(|(v, d)| -*v + (horizon - d)).collect();
+		[start_times, symmetric_vars].map(|vars| {
+			DisjunctivePropagator::new(
+				slv,
+				vars,
+				self.propagator.durations.clone(),
+				self.edge_finding_propagation_enabled(),
+				self.not_last_propagation_enabled(),
+				self.detectable_precedence_propagation_enabled(),
+			)
+		})
+	}
+}
+
 impl<E> Constraint<E> for Disjunctive
 where
 	E: ReasoningEngine,
@@ -213,35 +244,23 @@ where
 	}
 
 	fn to_solver(&self, slv: &mut LoweringContext<'_>) -> Result<(), LoweringError> {
-		let start_times = self
-			.propagator
-			.start_times
-			.iter()
-			.map(|&v| slv.solver_view(v))
-			.collect_vec();
-		// Add symmetric version of start time for upper bound propagation
-		let iter = start_times.iter().zip(self.propagator.durations.iter());
-		let horizon = iter.clone().map(|(v, d)| v.max(slv) + d).max().unwrap();
-		let symmetric_vars: Vec<_> = iter.map(|(v, d)| -*v + (horizon - d)).collect();
+		for propagator in self.solver_propagators(slv) {
+			slv.add_propagator(Box::new(propagator));
+		}
+		Ok(())
+	}
+}
 
-		// Add detectable precedence propagators
-		DisjunctivePropagator::post(
-			slv,
-			start_times,
-			self.propagator.durations.clone(),
-			self.edge_finding_propagation_enabled(),
-			self.not_last_propagation_enabled(),
-			self.detectable_precedence_propagation_enabled(),
-		);
-		DisjunctivePropagator::post(
-			slv,
-			symmetric_vars,
-			self.propagator.durations.clone(),
-			self.edge_finding_propagation_enabled(),
-			self.not_last_propagation_enabled(),
-			self.detectable_precedence_propagation_enabled(),
-		);
-
+impl ImpliedConstraint for Disjunctive {
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		for propagator in self.solver_propagators(slv) {
+			Implied::post(slv, implication, propagator);
+		}
 		Ok(())
 	}
 }
@@ -1084,6 +1103,12 @@ impl<I> DisjunctivePropagator<I> {
 	}
 }
 
+impl<I> ImpliedPropagator for DisjunctivePropagator<I> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
+}
+
 impl<E, I> Propagator<E> for DisjunctivePropagator<I>
 where
 	E: ReasoningEngine,
@@ -1432,8 +1457,10 @@ mod tests {
 	use tracing_test::traced_test;
 
 	use crate::{
+		IntVal,
 		constraints::disjunctive::DisjunctivePropagator,
 		solver::{LiteralStrategy, Solver},
+		tests::assert_implied_constraint,
 	};
 
 	#[test]
@@ -1493,5 +1520,27 @@ mod tests {
 		4, 1, 0"#]],
 			);
 		}
+	}
+
+	#[test]
+	fn test_implied_disjunctive() {
+		// TODO: Add a task with zero duration. The edge-finding explanation of
+		// the plain propagator then fails a debug assertion.
+		let durations: [IntVal; 3] = [2, 1, 1];
+		assert_implied_constraint(
+			&[0..=3, 0..=3, 0..=3],
+			|prb, r, x| {
+				prb.disjunctive()
+					.start_times(x.to_vec())
+					.durations(durations.to_vec())
+					.implied_by(r)
+					.post()
+			},
+			|s| {
+				(0..3).all(|i| {
+					(0..i).all(|j| s[i] + durations[i] <= s[j] || s[j] + durations[j] <= s[i])
+				})
+			},
+		);
 	}
 }

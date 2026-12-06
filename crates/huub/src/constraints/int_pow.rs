@@ -10,14 +10,18 @@ use crate::{
 	DeepClone, IntVal,
 	actions::{
 		InitActions, IntDecisionActions, IntInspectionActions, IntPropCond, PostingActions,
-		ReasonActions, ReasoningContext, ReasoningEngine,
+		PropagationActions, ReasonActions, ReasoningContext, ReasoningEngine,
 	},
 	constraints::{
-		Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus, reason_ty,
+		Conflict, Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus,
+		int_linear::IntLinear,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator, refute},
+		reason_ty,
 	},
 	helpers::overflow::{OverflowImpossible, OverflowMode, OverflowPossible},
 	lower::{LoweringContext, LoweringError},
-	solver::{IntLitMeaning, engine::Engine, queue::PriorityLevel},
+	model::{self, SimplificationContext},
+	solver::{self, BoolView, IntLitMeaning, engine::Engine, queue::PriorityLevel},
 };
 
 /// Bounds propagator for the constraint `result = base^exponent`.
@@ -141,8 +145,11 @@ where
 			return Ok(());
 		}
 
+		// The positive base is a condition of the propagation: a negative base
+		// with an even exponent can give the same result.
 		let reason = reason_ty::<E::PropagationContext<'_>, _>(|ctx, reason| {
 			reason.extend([
+				self.base.lit(ctx, IntLitMeaning::GreaterEq(1)),
 				self.result.min_lit(ctx),
 				self.result.max_lit(ctx),
 				self.exponent.min_lit(ctx),
@@ -305,6 +312,15 @@ where
 		};
 		let exp_candidates = [exp_lb, exp_ub, exp_largest_even, exp_largest_odd];
 
+		let reason = reason_ty::<E::PropagationContext<'_>, _>(|ctx, reason| {
+			reason.extend([
+				self.base.min_lit(ctx),
+				self.base.max_lit(ctx),
+				self.exponent.min_lit(ctx),
+				self.exponent.max_lit(ctx),
+			]);
+		});
+
 		// Compute the extrema candidates from from `base_candidates` and
 		// `exp_candidates`
 		let (lb, ub) = match base_candidates
@@ -318,19 +334,13 @@ where
 			})
 			.minmax()
 		{
-			MinMaxResult::NoElements => unreachable!(),
+			// The base is zero and the exponent is negative. A clause excludes
+			// this case, but it does not hold in check mode of [`Implied`].
+			MinMaxResult::NoElements => return Err(ctx.declare_conflict(reason)),
 			MinMaxResult::OneElement(b) => (b, b),
 			MinMaxResult::MinMax(lb, ub) => (lb, ub),
 		};
 
-		let reason = reason_ty::<E::PropagationContext<'_>, _>(|ctx, reason| {
-			reason.extend([
-				self.base.min_lit(ctx),
-				self.base.max_lit(ctx),
-				self.exponent.min_lit(ctx),
-				self.exponent.max_lit(ctx),
-			]);
-		});
 		self.result.tighten_min(ctx, lb, reason)?;
 		self.result.tighten_max(ctx, ub, reason)?;
 		Ok(())
@@ -374,27 +384,7 @@ impl<I1, I2, I3> IntPowBounds<OverflowPossible, I1, I2, I3> {
 		I2: IntDecisionActions<E> + IntSolverActions<Engine>,
 		I3: IntDecisionActions<E> + IntSolverActions<Engine>,
 	{
-		// Ensure that if the base is negative, then the exponent cannot be zero
-		let (exp_lb, exp_ub) = exponent.bounds(solver);
-		let (base_lb, base_ub) = base.bounds(solver);
-		if exp_lb < 0 || (base_lb..=base_ub).contains(&0) {
-			// (exp < 0) -> (base != 0)
-			let clause = [
-				exponent.lit(solver, IntLitMeaning::GreaterEq(0)),
-				base.lit(solver, IntLitMeaning::NotEq(0)),
-			];
-			solver.add_clause(clause)?;
-		}
-
-		// Ensure that if the exponent is zero, then the result is one
-		if (exp_lb..=exp_ub).contains(&0) {
-			// (exp == 0) -> (res == 1)
-			let clause = [
-				exponent.lit(solver, IntLitMeaning::NotEq(0)),
-				result.lit(solver, IntLitMeaning::Eq(1)),
-			];
-			solver.add_clause(clause)?;
-		}
+		Self::post_clauses(solver, &base, &exponent, &result, None)?;
 
 		if Self::can_overflow(solver, &base, &exponent) {
 			solver.add_propagator(Box::new(IntPowBounds::<OverflowPossible, _, _, _> {
@@ -410,6 +400,94 @@ impl<I1, I2, I3> IntPowBounds<OverflowPossible, I1, I2, I3> {
 				result,
 				overflow_mode: PhantomData,
 			}));
+		}
+		Ok(())
+	}
+
+	/// Post the clauses that exclude a zero base with a negative exponent, and
+	/// that fix the result to one if the exponent is zero.
+	///
+	/// If `guard` is given, then it is added to each clause, so the clauses are
+	/// only enforced if `guard` is `false`.
+	fn post_clauses<E>(
+		solver: &mut E,
+		base: &I1,
+		exponent: &I2,
+		result: &I3,
+		guard: Option<E::Atom>,
+	) -> Result<(), E::Conflict>
+	where
+		E: PostingActions + ?Sized,
+		I1: IntDecisionActions<E>,
+		I2: IntDecisionActions<E>,
+		I3: IntDecisionActions<E>,
+	{
+		let (exp_lb, exp_ub) = exponent.bounds(solver);
+		let (base_lb, base_ub) = base.bounds(solver);
+		if exp_lb < 0 || (base_lb..=base_ub).contains(&0) {
+			// (exp < 0) -> (base != 0)
+			let clause = [
+				exponent.lit(solver, IntLitMeaning::GreaterEq(0)),
+				base.lit(solver, IntLitMeaning::NotEq(0)),
+			];
+			solver.add_clause(guard.iter().cloned().chain(clause))?;
+		}
+
+		if (exp_lb..=exp_ub).contains(&0) {
+			// (exp == 0) -> (res == 1)
+			let clause = [
+				exponent.lit(solver, IntLitMeaning::NotEq(0)),
+				result.lit(solver, IntLitMeaning::Eq(1)),
+			];
+			solver.add_clause(guard.iter().cloned().chain(clause))?;
+		}
+		Ok(())
+	}
+}
+
+impl
+	IntPowBounds<OverflowPossible, solver::View<IntVal>, solver::View<IntVal>, solver::View<IntVal>>
+{
+	/// Create a new [`IntPowBounds`] propagator that is enforced only when
+	/// `implication` holds, and post it in the solver.
+	///
+	/// The propagator is wrapped in [`Implied`]. The clauses
+	/// that [`IntPowBounds::post`] adds are only enforced if `implication`
+	/// holds.
+	pub(crate) fn post_implied<E>(
+		solver: &mut E,
+		base: solver::View<IntVal>,
+		exponent: solver::View<IntVal>,
+		result: solver::View<IntVal>,
+		implication: solver::View<bool>,
+	) -> Result<(), E::Conflict>
+	where
+		E: PostingActions + ReasoningContext<Atom = solver::View<bool>> + ?Sized,
+		solver::View<IntVal>: IntDecisionActions<E>,
+	{
+		let guard = match implication.0 {
+			BoolView::Const(false) => return Ok(()),
+			BoolView::Const(true) => None,
+			BoolView::Lit(_) => Some(!implication),
+		};
+		Self::post_clauses(solver, &base, &exponent, &result, guard)?;
+
+		if Self::can_overflow(solver, &base, &exponent) {
+			let propagator = IntPowBounds::<OverflowPossible, _, _, _> {
+				base,
+				exponent,
+				result,
+				overflow_mode: PhantomData,
+			};
+			Implied::post(solver, implication, propagator);
+		} else {
+			let propagator = IntPowBounds::<OverflowImpossible, _, _, _> {
+				base,
+				exponent,
+				result,
+				overflow_mode: PhantomData,
+			};
+			Implied::post(solver, implication, propagator);
 		}
 		Ok(())
 	}
@@ -459,6 +537,72 @@ where
 		IntPowBounds::post(slv, base, exponent, result).unwrap();
 		Ok(())
 	}
+}
+
+impl<OM: OverflowMode> ImpliedConstraint
+	for IntPowBounds<OM, model::View<IntVal>, model::View<IntVal>, model::View<IntVal>>
+{
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<SimplificationStatus, Conflict<model::View<bool>>> {
+		let IntPowBounds {
+			base,
+			exponent,
+			result,
+			..
+		} = *self;
+		let rewritten = match (base.val(ctx), exponent.val(ctx), result.val(ctx)) {
+			(Some(0), _, _) if exponent.max(ctx) < 0 => return refute(ctx, implication),
+			(Some(b), Some(e), Some(r)) => {
+				let holds = (b != 0 || e >= 0) && {
+					let (v, overflow) = overflowing_pow(b, e);
+					!overflow && v == r
+				};
+				return if holds {
+					Ok(SimplificationStatus::Subsumed)
+				} else {
+					refute(ctx, implication)
+				};
+			}
+			(_, Some(0), _) => IntLinear::post_implied_eq(ctx, &[(result, 1)], 1, implication),
+			(_, Some(1), _) => {
+				IntLinear::post_implied_eq(ctx, &[(base, 1), (result, -1)], 0, implication)
+			}
+			_ => false,
+		};
+		Ok(if rewritten {
+			SimplificationStatus::Subsumed
+		} else {
+			SimplificationStatus::NoFixpoint
+		})
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let IntPowBounds {
+			base,
+			exponent,
+			result,
+			..
+		} = *self;
+		let base = slv.solver_view(base);
+		let exponent = slv.solver_view(exponent);
+		let result = slv.solver_view(result);
+		IntPowBounds::post_implied(slv, base, exponent, result, implication)?;
+		Ok(())
+	}
+}
+
+impl<OM: OverflowMode, I1, I2, I3> ImpliedPropagator for IntPowBounds<OM, I1, I2, I3> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
 }
 
 impl<OM, E, I1, I2, I3> Propagator<E> for IntPowBounds<OM, I1, I2, I3>
@@ -517,9 +661,42 @@ mod tests {
 
 	use crate::{
 		IntVal,
-		constraints::int_pow::IntPowBounds,
+		constraints::int_pow::{IntPowBounds, overflowing_pow},
 		solver::{LiteralStrategy, Solver},
+		tests::assert_implied_constraint,
 	};
+
+	#[test]
+	#[traced_test]
+	fn test_implied_int_pow() {
+		// The decisions are undecided, the exponent is negative while the base
+		// can be zero, the base is fixed to zero, the exponent is fixed to zero
+		// and to one, and all decisions are fixed.
+		for [b, e, r] in [
+			[-2..=2, -2..=3, -4..=4],
+			[-2..=2, -2..=-1, -2..=2],
+			[-3..=-1, -2..=2, -4..=4],
+			[0..=2, -1..=1, 0..=2],
+			[-1..=0, -3..=-1, -1..=1],
+			[0..=0, -2..=1, -1..=1],
+			[-2..=2, 0..=0, -1..=2],
+			[-2..=2, 1..=1, -2..=2],
+			[0..=0, -1..=-1, 0..=0],
+			[2..=2, 3..=3, 8..=8],
+			[2..=2, 3..=3, 7..=7],
+		] {
+			assert_implied_constraint(
+				&[b, e, r],
+				|prb, r, x| prb.pow(x[0], x[1]).result(x[2]).implied_by(r).post(),
+				|x| {
+					(x[0] != 0 || x[1] >= 0) && {
+						let (v, overflow) = overflowing_pow(x[0], x[1]);
+						!overflow && v == x[2]
+					}
+				},
+			);
+		}
+	}
 
 	#[test]
 	#[traced_test]

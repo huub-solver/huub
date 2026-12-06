@@ -1,0 +1,20 @@
+{
+  "variables": {
+    "p" : { "type" : "int", "domain" : [[0, 2]] },
+    "q" : { "type" : "int", "domain" : [[0, 2]] },
+    "w" : { "type" : "int", "domain" : [[0, 1]] },
+    "b" : { "type" : "bool" }
+  },
+  "arrays": {
+    "X_INTRODUCED_21_" : { "a": [2, 1] },
+    "X_INTRODUCED_17_" : { "a": [0, "p"] },
+    "X_INTRODUCED_18_" : { "a": [0, "q"] },
+    "X_INTRODUCED_19_" : { "a": [2, "w"] }
+  },
+  "constraints": [
+    { "id" : "huub_diffn_int_imp", "args" : ["X_INTRODUCED_17_", "X_INTRODUCED_18_", "X_INTRODUCED_19_", "X_INTRODUCED_21_", "b"]}
+  ],
+  "output": ["p", "q", "w", "b"],
+  "solve": { "method" : "satisfy" },
+  "version": "1.0"
+}

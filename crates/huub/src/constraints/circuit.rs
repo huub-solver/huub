@@ -22,10 +22,12 @@ use crate::{
 		ReasoningEngine,
 	},
 	constraints::{
-		Constraint, IntModelActions, IntSolverActions, NO_REASON, Propagator, SimplificationStatus,
+		Conflict, Constraint, IntModelActions, IntSolverActions, NO_REASON, Propagator,
+		SimplificationStatus,
+		meta_implied::{Implied, ImpliedConstraint, refute},
 	},
 	lower::{LoweringContext, LoweringError},
-	model::View,
+	model::{SimplificationContext, View},
 	solver::IntLitMeaning,
 };
 
@@ -33,7 +35,13 @@ use crate::{
 ///
 /// Enforces that the successor variables form a single cycle through all nodes
 /// (or, for `subcircuit`, through a subset, with the rest self-looping).
-#[derive(Clone, Debug, DeepClone, Eq, Hash, PartialEq)]
+///
+/// A clone is a new constraint on the same successors, with the same
+/// configuration, but without the state of its propagators. The `no_cycle`
+/// propagator records events in its advisors, which must not be copied into a
+/// constraint that is posted anew (e.g., by [`Implied`] when its implication
+/// becomes `true`). [`DeepClone`] copies the state.
+#[derive(Debug, DeepClone, Eq, Hash, PartialEq)]
 pub struct Circuit<const SUBCIRCUIT: bool> {
 	/// Instance of the [`CircuitNoCycle`] propagator.
 	no_cycle_prop: CircuitNoCycle<SUBCIRCUIT, View<IntVal>>,
@@ -89,6 +97,13 @@ impl<const SUBCIRCUIT: bool> Circuit<SUBCIRCUIT> {
 	/// [`Solver`](crate::solver::Solver) object.
 	fn scc_propagation(&self) -> bool {
 		self.scc.unwrap_or(false)
+	}
+}
+
+impl<const SUBCIRCUIT: bool> Clone for Circuit<SUBCIRCUIT> {
+	fn clone(&self) -> Self {
+		let graph = &self.no_cycle_prop.graph;
+		Self::new(graph.vars.clone(), graph.offset, self.no_cycle, self.scc)
 	}
 }
 
@@ -151,6 +166,69 @@ where
 		if scc {
 			CircuitScc::<SUBCIRCUIT, _>::post(slv, vars, offset);
 		}
+		Ok(())
+	}
+}
+
+impl<const SUBCIRCUIT: bool> ImpliedConstraint for Circuit<SUBCIRCUIT> {
+	fn simplify(
+		&mut self,
+		ctx: &mut SimplificationContext<'_>,
+		implication: View<bool>,
+	) -> Result<SimplificationStatus, Conflict<View<bool>>> {
+		let graph = &self.no_cycle_prop.graph;
+		let Some(vals) = graph
+			.vars
+			.iter()
+			.map(|v| v.val(ctx))
+			.collect::<Option<Vec<_>>>()
+		else {
+			return Ok(SimplificationStatus::NoFixpoint);
+		};
+		if graph.is_solution(&vals) {
+			Ok(SimplificationStatus::Subsumed)
+		} else {
+			refute(ctx, implication)
+		}
+	}
+
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let graph = &self.no_cycle_prop.graph;
+		let offset = graph.offset;
+		let max_node = offset + graph.vars.len() as IntVal - 1;
+		let vars = graph
+			.vars
+			.iter()
+			.map(|&var| slv.solver_view(var))
+			.collect_vec();
+		// The successors are in the node range, and, for `circuit`, no node is
+		// its own successor, if the implication holds.
+		for (i, var) in vars.iter().enumerate() {
+			let mut excluded = vec![
+				var.lit(slv, IntLitMeaning::Less(offset)),
+				var.lit(slv, IntLitMeaning::GreaterEq(max_node + 1)),
+			];
+			if !SUBCIRCUIT {
+				excluded.push(var.lit(slv, IntLitMeaning::Eq(graph.edge_val(i))));
+			}
+			for lit in excluded {
+				slv.add_clause([!implication, !lit])?;
+			}
+		}
+		// Only the `scc` propagator is used. The `no_cycle` propagator records
+		// events in its advisors, which [`Implied`] does not support. The
+		// `scc` propagator ignores successor values outside of the node range,
+		// which the clauses above exclude if the implication holds.
+		Implied::post(
+			slv,
+			implication,
+			CircuitScc::<SUBCIRCUIT, _>::new(vars, offset),
+		);
 		Ok(())
 	}
 }
@@ -220,6 +298,36 @@ impl<const SUBCIRCUIT: bool, I> CircuitGraph<SUBCIRCUIT, I> {
 		I: IntInspectionActions<C>,
 	{
 		!self.vars[k].in_domain(ctx, self.edge_val(k))
+	}
+
+	/// Whether the successor values `vals` satisfy the constraint.
+	pub(crate) fn is_solution(&self, vals: &[IntVal]) -> bool {
+		let Some(succ) = vals
+			.iter()
+			.map(|&v| self.val_to_pos(v))
+			.collect::<Option<Vec<_>>>()
+		else {
+			return false;
+		};
+		let on_cycle = (0..succ.len())
+			.filter(|&i| !SUBCIRCUIT || succ[i] != i)
+			.collect_vec();
+		let Some(&start) = on_cycle.first() else {
+			// Only `subcircuit` allows every node to be its own successor.
+			return true;
+		};
+		// The nodes on the cycle form a single cycle if following the
+		// successors from `start` visits each of them once before it returns.
+		let mut seen = vec![false; succ.len()];
+		let mut node = start;
+		for _ in 0..on_cycle.len() {
+			if seen[node] {
+				return false;
+			}
+			seen[node] = true;
+			node = succ[node];
+		}
+		node == start && on_cycle.iter().all(|&i| seen[i])
 	}
 
 	/// Create a new successor graph.
@@ -308,7 +416,33 @@ mod tests {
 		actions::IntDecisionActions,
 		model::Model,
 		solver::{IntLitMeaning, Solver, View as SolverView, branchers::WarmStartBrancher},
+		tests::assert_implied_constraint,
 	};
+
+	/// Whether the successors `succ` (with node `0` as value `1`) form a single
+	/// cycle, through all nodes, or, if `sub` is `true`, through the nodes that
+	/// are not their own successor.
+	fn is_circuit(succ: &[IntVal], sub: bool) -> bool {
+		let n = succ.len() as IntVal;
+		if succ.iter().any(|&s| !(1..=n).contains(&s)) {
+			return false;
+		}
+		let next = |i: usize| (succ[i] - 1) as usize;
+		let on_cycle: Vec<_> = (0..succ.len()).filter(|&i| !sub || next(i) != i).collect();
+		let Some(&start) = on_cycle.first() else {
+			return sub;
+		};
+		let mut len = 1;
+		let mut node = next(start);
+		while node != start && len <= succ.len() {
+			if !on_cycle.contains(&node) {
+				return false;
+			}
+			node = next(node);
+			len += 1;
+		}
+		node == start && len == on_cycle.len()
+	}
 
 	/// Simple 3-node circuit with two Hamiltonian cycles:
 	/// Tests that the default propagator enumerates all correct solutions.
@@ -506,6 +640,69 @@ mod tests {
     1, 2, 0
     2, 0, 1"#]],
 		);
+	}
+
+	#[test]
+	#[expect(
+		clippy::single_range_in_vec_init,
+		reason = "the array is the list of domains, which has one element"
+	)]
+	fn test_implied_circuit() {
+		// The successors have values outside of the node range, and the node
+		// range itself.
+		for sub in [false, true] {
+			for dom in [1..=3, 0..=4] {
+				assert_implied_constraint(
+					&[dom.clone(), dom.clone(), dom],
+					|prb, r, x| {
+						prb.circuit(x.iter().copied())
+							.subcircuit(sub)
+							.implied_by(r)
+							.post()
+					},
+					|x| is_circuit(x, sub),
+				);
+			}
+			assert_implied_constraint(
+				&[1..=4, 1..=4, 1..=4, 1..=4],
+				|prb, r, x| {
+					prb.circuit(x.iter().copied())
+						.subcircuit(sub)
+						.implied_by(r)
+						.post()
+				},
+				|x| is_circuit(x, sub),
+			);
+			// The propagation options do not disable the implied constraint.
+			assert_implied_constraint(
+				&[1..=3, 1..=3, 1..=3],
+				|prb, r, x| {
+					prb.circuit(x.iter().copied())
+						.subcircuit(sub)
+						.scc_propagation(false)
+						.no_cycle_propagation(true)
+						.implied_by(r)
+						.post()
+				},
+				|x| is_circuit(x, sub),
+			);
+			// A single node, and a node that is fixed.
+			assert_implied_constraint(
+				&[0..=2],
+				|prb, r, x| prb.circuit([x[0]]).subcircuit(sub).implied_by(r).post(),
+				|x| x[0] == 1,
+			);
+			assert_implied_constraint(
+				&[1..=3, 1..=3],
+				|prb, r, x| {
+					prb.circuit([x[0], 1.into(), x[1]])
+						.subcircuit(sub)
+						.implied_by(r)
+						.post()
+				},
+				|x| is_circuit(&[x[0], 1, x[1]], sub),
+			);
+		}
 	}
 
 	// -----------------------------

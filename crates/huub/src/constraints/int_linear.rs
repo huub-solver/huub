@@ -26,14 +26,16 @@ use crate::{
 	},
 	constraints::{
 		BoolModelActions, BoolSolverActions, Constraint, IntModelActions, IntSolverActions,
-		NO_REASON, Propagator, SimplificationStatus, reason_ty,
+		NO_REASON, Propagator, SimplificationStatus,
+		meta_implied::{Implied, ImpliedPropagator},
+		reason_ty,
 	},
 	helpers::{
 		overflow::{OverflowImpossible, OverflowMode, OverflowPossible},
 		true_type::True,
 	},
 	lower::{LoweringContext, LoweringError},
-	model::{self, expressions::proposition::PropositionConstraint},
+	model::{self, SimplificationContext, expressions::proposition::PropositionConstraint},
 	solver::{
 		self, BoolView, Decision, IntLitMeaning, Polarity, queue::PriorityLevel,
 		view::integer::IntView,
@@ -71,25 +73,17 @@ pub struct IntLinear<OF: OverflowMode> {
 	pub(crate) reif: Option<Reification>,
 }
 
-/// Type alias for the non-reified version of the [`IntLinearLessEqBoundsImpl`]
-/// propagator.
-pub type IntLinearLessEqBounds<OV, IV> = IntLinearLessEqBoundsImpl<OV, IV, True>;
-
-/// Bounds consistent propagator for the `int_lin_le` or `int_lin_le_imp`
-/// constraint.
+/// Bounds consistent propagator for the `int_lin_le` constraint.
+///
+/// The implied form, `int_lin_le_imp`, wraps this propagator in
+/// [`Implied`].
 #[derive(Clone, Debug, DeepClone, Eq, Hash, PartialEq)]
-pub struct IntLinearLessEqBoundsImpl<OV: OverflowMode, IV, BV> {
+pub struct IntLinearLessEqBounds<OV: OverflowMode, IV> {
 	/// Variables that are being summed
 	terms: Vec<IV>,
 	/// Maximum value of the sum can take
 	max: OV::Accumulator,
-	/// Reified variable, if any
-	reification: BV,
 }
-
-/// Type alias for the reified version of the [`IntLinearLessEqBoundsImpl`]
-/// propagator.
-pub type IntLinearLessEqImpBounds<OV, IV, BV> = IntLinearLessEqBoundsImpl<OV, IV, BV>;
 
 /// Type alias for the reified version of the [`IntLinearNotEqValueImpl`]
 /// propagator.
@@ -288,6 +282,55 @@ impl IntLinear<OverflowPossible> {
 		[neg, pos, rhs, rhs - pos, rhs - neg]
 			.into_iter()
 			.any(|x| IntVal::try_from(x).is_err())
+	}
+
+	/// Post the constraint `implication -> sum(c * v) = rhs`, for each term
+	/// `(v, c)` in `terms`, to replace a constraint in
+	/// [`Constraint::simplify`].
+	///
+	/// If a term, or its negation, can take a value that does not fit in
+	/// [`IntVal`], then nothing is posted and the result is `false`. Otherwise,
+	/// the result is `true`. [`Model::linear`](model::Model::linear) would
+	/// restrict the domain of such a term, regardless of `implication`.
+	pub(crate) fn post_implied_eq(
+		ctx: &mut SimplificationContext<'_>,
+		terms: &[(model::View<IntVal>, IntVal)],
+		rhs: IntVal,
+		implication: model::View<bool>,
+	) -> bool {
+		let fits = |&(v, c): &(model::View<IntVal>, IntVal)| {
+			let (lb, ub) = v.bounds(ctx);
+			[lb, ub].into_iter().all(|b| {
+				let t = DoubleIntVal::from(b) * DoubleIntVal::from(c);
+				IntVal::try_from(t).is_ok() && IntVal::try_from(-t).is_ok()
+			})
+		};
+		if !terms.iter().all(fits) {
+			return false;
+		}
+		let terms = terms
+			.iter()
+			.filter(|&&(_, c)| c != 0)
+			.map(|&(v, c)| v * c)
+			.collect_vec();
+		let reif = Some(Reification::ImpliedBy(implication));
+		let comparator = LinComparator::Equal;
+		if Self::can_overflow(ctx, &terms, rhs.into()) {
+			let _ = ctx.post_constraint(IntLinear::<OverflowPossible> {
+				terms,
+				comparator,
+				rhs: rhs.into(),
+				reif,
+			});
+		} else {
+			let _ = ctx.post_constraint(IntLinear::<OverflowImpossible> {
+				terms,
+				comparator,
+				rhs,
+				reif,
+			});
+		}
+		true
 	}
 }
 
@@ -664,45 +707,30 @@ where
 						!r,
 					);
 				}
-				IntLinearLessEqImpBounds::<_, _, Decision<bool>>::post(
-					slv,
-					negate_terms(&terms),
-					-rhs,
-					r,
-				);
-				IntLinearLessEqImpBounds::<_, _, Decision<bool>>::post(slv, terms, rhs, r);
+				IntLinearLessEqBounds::post_implied(slv, negate_terms(&terms), -rhs, r);
+				IntLinearLessEqBounds::post_implied(slv, terms, rhs, r);
 			}
 			(LinComparator::LessEq, None) => {
 				IntLinearLessEqBounds::post(slv, terms, rhs);
 			}
 			(LinComparator::LessEq, Some(r)) => {
 				if full_reif {
-					IntLinearLessEqImpBounds::<_, _, Decision<bool>>::post(
+					IntLinearLessEqBounds::post_implied(
 						slv,
 						negate_terms(&terms),
 						-(rhs + 1.into()),
 						!r,
 					);
 				}
-				IntLinearLessEqImpBounds::<_, _, Decision<bool>>::post(slv, terms, rhs, r);
+				IntLinearLessEqBounds::post_implied(slv, terms, rhs, r);
 			}
 			(LinComparator::NotEqual, None) => {
 				IntLinearNotEqValue::post(slv, terms, rhs);
 			}
 			(LinComparator::NotEqual, Some(r)) => {
 				if full_reif {
-					IntLinearLessEqImpBounds::<_, _, Decision<bool>>::post(
-						slv,
-						terms.clone(),
-						rhs,
-						!r,
-					);
-					IntLinearLessEqImpBounds::<_, _, Decision<bool>>::post(
-						slv,
-						negate_terms(&terms),
-						-rhs,
-						!r,
-					);
+					IntLinearLessEqBounds::post_implied(slv, terms.clone(), rhs, !r);
+					IntLinearLessEqBounds::post_implied(slv, negate_terms(&terms), -rhs, !r);
 				}
 				IntLinearNotEqImpValue::<_, _, Decision<bool>>::post(slv, terms, rhs, r);
 			}
@@ -732,6 +760,17 @@ where
 	}
 }
 
+impl<OV: OverflowMode, IV> IntLinearLessEqBounds<OV, IV> {
+	/// Create a new [`IntLinearLessEqBounds`] propagator that enforces that the
+	/// sum of `terms` is at most `max`, without posting it.
+	///
+	/// The caller is responsible for choosing an [`OverflowMode`] that is
+	/// valid for the domains of `terms`.
+	pub(crate) fn new(terms: Vec<IV>, max: OV::Accumulator) -> Self {
+		Self { terms, max }
+	}
+}
+
 impl IntLinearLessEqBounds<OverflowPossible, solver::View<IntVal>> {
 	/// Create a new [`IntLinearLessEqBounds`] propagator and post it in the
 	/// solver.
@@ -749,6 +788,30 @@ impl IntLinearLessEqBounds<OverflowPossible, solver::View<IntVal>> {
 		E: PostingActions + ?Sized,
 		solver::View<IntVal>: IntInspectionActions<E>,
 	{
+		Self::post_implied(solver, vars, max, true.into());
+	}
+
+	/// Create a new [`IntLinearLessEqBounds`] propagator that is enforced
+	/// only when `implication` holds, and post it in the solver.
+	///
+	/// # Panics
+	///
+	/// Panics if `implication` is not `false` and no terms are given. An empty
+	/// linear constraint is a constant comparison rather than a propagation
+	/// problem, so the caller must evaluate it directly instead of posting a
+	/// propagator.
+	pub(crate) fn post_implied<E>(
+		solver: &mut E,
+		vars: impl IntoIterator<Item = solver::View<IntVal>>,
+		max: impl Into<DoubleIntVal>,
+		implication: solver::View<bool>,
+	) where
+		E: PostingActions + ?Sized,
+		solver::View<IntVal>: IntInspectionActions<E>,
+	{
+		if implication.0 == BoolView::Const(false) {
+			return;
+		}
 		let mut max = max.into();
 		let vars: Vec<solver::View<IntVal>> = vars
 			.into_iter()
@@ -767,26 +830,27 @@ impl IntLinearLessEqBounds<OverflowPossible, solver::View<IntVal>> {
 		);
 
 		if IntLinear::can_overflow(solver, &vars, max) {
-			solver.add_propagator(Box::new(Self {
-				terms: vars,
-				max,
-				reification: True,
-			}));
+			Implied::post(solver, implication, Self::new(vars, max));
 		} else {
-			solver.add_propagator(Box::new(IntLinearLessEqBounds::<OverflowImpossible, _> {
-				terms: vars,
-				max: max as IntVal,
-				reification: True,
-			}));
+			Implied::post(
+				solver,
+				implication,
+				IntLinearLessEqBounds::<OverflowImpossible, _>::new(vars, max as IntVal),
+			);
 		}
 	}
 }
 
-impl<OF, BV, E, IV> Propagator<E> for IntLinearLessEqBoundsImpl<OF, IV, BV>
+impl<OF: OverflowMode, IV> ImpliedPropagator for IntLinearLessEqBounds<OF, IV> {
+	// The propagator does not rely on its own changes, and it does not change
+	// trailed state in `propagate`, so the cheaper test check mode is sound.
+	const SPECULATE: bool = false;
+}
+
+impl<OF, E, IV> Propagator<E> for IntLinearLessEqBounds<OF, IV>
 where
 	OF: OverflowMode,
 	E: ReasoningEngine,
-	BV: BoolSolverActions<E>,
 	IV: IntSolverActions<E>,
 	E::Atom: BoolSolverActions<E>,
 {
@@ -804,18 +868,13 @@ where
 		reason: &mut E::ReasonSink<'_>,
 	) {
 		let i = data as usize;
-		let const_true: bool = TypeId::of::<BV>() == TypeId::of::<True>();
-		debug_assert!(i <= self.terms.len());
-		debug_assert!(!const_true || i < self.terms.len());
+		debug_assert!(i < self.terms.len());
 
-		reason.reserve(self.terms.len() - const_true as usize);
+		reason.reserve(self.terms.len() - 1);
 		for (j, t) in self.terms.iter().enumerate() {
 			if j != i {
 				reason.push(t.min_lit(ctx));
 			}
-		}
-		if !const_true && i < self.terms.len() {
-			reason.push(self.reification.clone().into());
 		}
 	}
 
@@ -824,7 +883,6 @@ where
 		for v in self.terms.iter() {
 			v.enqueue_when(ctx, IntPropCond::LowerBound);
 		}
-		self.reification.enqueue_when_fixed(ctx);
 	}
 
 	// propagation rule: x[i] <= rhs - sum_{j != i} x[j].min
@@ -835,34 +893,12 @@ where
 		skip(self, ctx)
 	)]
 	fn propagate(&mut self, ctx: &mut E::PropagationContext<'_>) -> Result<(), E::Conflict> {
-		// If the reified variable is false, skip propagation
-		let r_val = self.reification.val(ctx);
-		if r_val == Some(false) {
-			return Ok(());
-		}
-
 		// Compute the sum of the lower bounds of all terms
 		let lb_sum = self
 			.terms
 			.iter()
 			.map(|v| OF::Accumulator::from(v.min(ctx)))
 			.sum();
-
-		if TypeId::of::<BV>() != TypeId::of::<True>() {
-			// Propagate the reified variable if the sum of lower bounds is
-			// greater than the right-hand-side value
-			if lb_sum > self.max {
-				self.reification.fix(ctx, false, |ctx, reason| {
-					reason.extend(self.terms.iter().map(|v| v.min_lit(ctx)));
-				})?;
-			}
-		}
-
-		// skip the remaining propagation if the reified variable is not
-		// assigned to true
-		if r_val != Some(true) {
-			return Ok(());
-		}
 
 		// propagate the upper bound of the variables
 		for (j, v) in self.terms.iter().enumerate() {
@@ -878,68 +914,6 @@ where
 			}
 		}
 		Ok(())
-	}
-}
-
-impl IntLinearLessEqImpBounds<OverflowPossible, solver::View<IntVal>, Decision<bool>> {
-	/// Create a new [`IntLinearLessEqImpBounds`] propagator and post it in the
-	/// solver.
-	///
-	/// # Panics
-	///
-	/// Panics if no terms are given. An empty linear constraint is a constant
-	/// comparison rather than a propagation problem, so the caller must
-	/// evaluate it directly instead of posting a propagator.
-	pub fn post<E>(
-		solver: &mut E,
-		vars: impl IntoIterator<Item = solver::View<IntVal>>,
-		max: impl Into<DoubleIntVal>,
-		reification: solver::View<bool>,
-	) where
-		E: PostingActions + ?Sized,
-		solver::View<IntVal>: IntInspectionActions<E>,
-	{
-		let mut max = max.into();
-		let reification = match reification.0 {
-			BoolView::Lit(r) => r,
-			BoolView::Const(true) => {
-				return IntLinearLessEqBounds::post(solver, vars, max);
-			}
-			BoolView::Const(false) => return,
-		};
-		let vars: Vec<_> = vars
-			.into_iter()
-			.filter(|v| {
-				if let Some(c) = v.val(solver) {
-					max -= DoubleIntVal::from(c);
-					false
-				} else {
-					true
-				}
-			})
-			.collect();
-		assert!(
-			!vars.is_empty(),
-			"`IntLinearLessEqImpBounds::post` must be given at least one term"
-		);
-
-		if IntLinear::can_overflow(solver, &vars, max) {
-			solver.add_propagator(Box::new(Self {
-				terms: vars,
-				max,
-				reification,
-			}));
-		} else {
-			solver.add_propagator(Box::new(IntLinearLessEqImpBounds::<
-				OverflowImpossible,
-				_,
-				_,
-			> {
-				terms: vars,
-				max: max as IntVal,
-				reification,
-			}));
-		}
 	}
 }
 
@@ -1360,6 +1334,153 @@ mod tests {
 		2, 1, 2
 		2, 2, 1
 		2, 2, 2"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_post_implied_const() {
+		let mut slv = Solver::default();
+		let a = slv
+			.new_int_decision(1..=3)
+			.order_literals(LiteralStrategy::Eager)
+			.view();
+
+		// A false implication posts nothing, even without terms.
+		IntLinearLessEqBounds::post_implied(&mut slv, [], 0, false.into());
+		// A true implication posts the plain propagator.
+		IntLinearLessEqBounds::post_implied(&mut slv, [a], 2, true.into());
+
+		slv.expect_solutions(
+			&[a],
+			expect![[r#"
+    1
+    2"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_post_implied_fixed_terms() {
+		let mut slv = Solver::default();
+		let r = slv.new_bool_decision();
+		let a = slv
+			.new_int_decision(1..=3)
+			.order_literals(LiteralStrategy::Eager)
+			.view();
+
+		// The fixed term `2` is moved to the right-hand side: `r -> a <= 1`.
+		IntLinearLessEqBounds::post_implied(&mut slv, [a, 2.into()], 3, r.into());
+
+		slv.expect_solutions(
+			&[r.into(), a],
+			expect![[r#"
+    0, 1
+    0, 2
+    0, 3
+    1, 1"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_reified_by_linear_eq_sat() {
+		let mut prb = Model::default();
+		let r = prb.new_bool_decision();
+		let a = prb.new_int_decision(1..=2);
+		let b = prb.new_int_decision(1..=2);
+		let c = prb.new_int_decision(1..=2);
+
+		prb.linear(a * 2 + b + c)
+			.eq(6)
+			.reified_by(r)
+			.post()
+			.unwrap();
+
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let a = map.get_any(&mut slv, a.into());
+		let b = map.get_any(&mut slv, b.into());
+		let c = map.get_any(&mut slv, c.into());
+		let r = map.get_any(&mut slv, r.into());
+		slv.expect_solutions(
+			&[r, a, b, c],
+			expect![[r#"
+    false, 1, 1, 1
+    false, 1, 1, 2
+    false, 1, 2, 1
+    false, 2, 1, 2
+    false, 2, 2, 1
+    false, 2, 2, 2
+    true, 1, 2, 2
+    true, 2, 1, 1"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_reified_by_linear_le_sat() {
+		let mut prb = Model::default();
+		let r = prb.new_bool_decision();
+		let a = prb.new_int_decision(1..=2);
+		let b = prb.new_int_decision(1..=2);
+		let c = prb.new_int_decision(1..=2);
+
+		prb.linear(a * 2 + b + c)
+			.le(5)
+			.reified_by(r)
+			.post()
+			.unwrap();
+
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let a = map.get_any(&mut slv, a.into());
+		let b = map.get_any(&mut slv, b.into());
+		let c = map.get_any(&mut slv, c.into());
+		let r = map.get_any(&mut slv, r.into());
+		slv.expect_solutions(
+			&[r, a, b, c],
+			expect![[r#"
+    false, 1, 2, 2
+    false, 2, 1, 1
+    false, 2, 1, 2
+    false, 2, 2, 1
+    false, 2, 2, 2
+    true, 1, 1, 1
+    true, 1, 1, 2
+    true, 1, 2, 1"#]],
+		);
+	}
+
+	#[test]
+	#[traced_test]
+	fn test_reified_by_linear_ne_sat() {
+		let mut prb = Model::default();
+		let r = prb.new_bool_decision();
+		let a = prb.new_int_decision(1..=2);
+		let b = prb.new_int_decision(1..=2);
+		let c = prb.new_int_decision(1..=2);
+
+		prb.linear(a * 2 + b + c)
+			.ne(6)
+			.reified_by(r)
+			.post()
+			.unwrap();
+
+		let (mut slv, map): (Solver, _) = prb.lower().to_solver().unwrap();
+		let a = map.get_any(&mut slv, a.into());
+		let b = map.get_any(&mut slv, b.into());
+		let c = map.get_any(&mut slv, c.into());
+		let r = map.get_any(&mut slv, r.into());
+		slv.expect_solutions(
+			&[r, a, b, c],
+			expect![[r#"
+    false, 1, 2, 2
+    false, 2, 1, 1
+    true, 1, 1, 1
+    true, 1, 1, 2
+    true, 1, 2, 1
+    true, 2, 1, 2
+    true, 2, 2, 1
+    true, 2, 2, 2"#]],
 		);
 	}
 

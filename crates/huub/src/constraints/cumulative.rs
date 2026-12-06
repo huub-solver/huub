@@ -17,9 +17,10 @@ use crate::{
 	},
 	constraints::{
 		Constraint, IntModelActions, IntSolverActions, Propagator, SimplificationStatus,
+		meta_implied::{Implied, ImpliedConstraint, ImpliedPropagator},
 	},
 	lower::{LoweringContext, LoweringError},
-	model,
+	model::{self},
 	solver::{Polarity, engine::Engine, queue::PriorityLevel},
 };
 
@@ -453,6 +454,43 @@ where
 	}
 }
 
+impl ImpliedConstraint for Cumulative {
+	fn to_solver(
+		&self,
+		slv: &mut LoweringContext<'_>,
+		implication: model::View<bool>,
+	) -> Result<(), LoweringError> {
+		let implication = slv.solver_view(implication);
+		let constraint = &self;
+		let propagator = CumulativePropagator::new(
+			constraint
+				.propagator
+				.start_times
+				.iter()
+				.map(|&v| slv.solver_view(v))
+				.collect_vec(),
+			constraint
+				.propagator
+				.durations
+				.iter()
+				.map(|&v| slv.solver_view(v))
+				.collect_vec(),
+			constraint
+				.propagator
+				.usages
+				.iter()
+				.map(|&v| slv.solver_view(v))
+				.collect_vec(),
+			slv.solver_view(constraint.propagator.capacity),
+			constraint.energy_overload_checking_enabled(),
+			constraint.edge_finding_propagation_enabled(),
+			constraint.opportunistic_edge_finding_propagation_enabled(),
+		);
+		Implied::post(slv, implication, propagator);
+		Ok(())
+	}
+}
+
 impl<E> Propagator<E> for Cumulative
 where
 	E: ReasoningEngine,
@@ -580,6 +618,12 @@ impl<I1, I2, I3, I4> CumulativePropagator<I1, I2, I3, I4> {
 	}
 }
 
+impl<I1, I2, I3, I4> ImpliedPropagator for CumulativePropagator<I1, I2, I3, I4> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
+}
+
 impl<E, I1, I2, I3, I4> Propagator<E> for CumulativePropagator<I1, I2, I3, I4>
 where
 	E: ReasoningEngine,
@@ -669,6 +713,7 @@ mod tests {
 		constraints::cumulative::Cumulative,
 		model::{ConstraintId, Model},
 		solver::Solver,
+		tests::assert_implied_constraint,
 	};
 
 	/// Every edge-finding configuration `(check, filtering,
@@ -684,6 +729,18 @@ mod tests {
 	/// An edge-finding configuration as `(check, filtering,
 	/// opportunistic)`.
 	type EdgeFindingConfig = (bool, bool, bool);
+
+	/// Whether the tasks with start times `s`, durations `d`, and usages `u`
+	/// never use more than `cap` of the resource at the same time.
+	fn fits(s: &[IntVal], d: &[IntVal], u: &[IntVal], cap: IntVal) -> bool {
+		s.iter().all(|&t| {
+			let used: IntVal = (0..s.len())
+				.filter(|&j| s[j] <= t && t < s[j] + d[j])
+				.map(|j| u[j])
+				.sum();
+			used <= cap
+		})
+	}
 
 	/// The bounded max-subset-sum underlying the strengthening rules.
 	#[test]
@@ -913,5 +970,37 @@ mod tests {
 		let (mut usages, mut capacity) = (vec![2, 1], 3);
 		Cumulative::tighten_capacity(&mut usages, &mut capacity, &[(0, 2), (0, 2)]);
 		assert_eq!((usages, capacity), (vec![2, 1], 3));
+	}
+
+	#[test]
+	fn test_implied_cumulative() {
+		// Fixed durations, usages, and capacity.
+		assert_implied_constraint(
+			&[0..=3, 0..=3, 0..=3],
+			|prb, r, x| {
+				prb.cumulative()
+					.start_times(x.to_vec())
+					.durations(vec![2_i64, 1, 2])
+					.usages(vec![1_i64, 2, 1])
+					.capacity(2_i64)
+					.implied_by(r)
+					.post()
+			},
+			|x| fits(x, &[2, 1, 2], &[1, 2, 1], 2),
+		);
+		// Durations, usages, and capacity that are decisions.
+		assert_implied_constraint(
+			&[0..=2, 0..=2, 0..=2, 0..=2, 1..=2, 1..=2, 1..=2],
+			|prb, r, x| {
+				prb.cumulative()
+					.start_times(x[0..2].to_vec())
+					.durations(x[2..4].to_vec())
+					.usages(x[4..6].to_vec())
+					.capacity(x[6])
+					.implied_by(r)
+					.post()
+			},
+			|x| fits(&x[0..2], &x[2..4], &x[4..6], x[6]),
+		);
 	}
 }

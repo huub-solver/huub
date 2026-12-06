@@ -10,7 +10,10 @@ use crate::{
 		InitActions, IntInspectionActions, IntPropCond, IntPropagationActions, PostingActions,
 		PropagationActions, ReasoningEngine,
 	},
-	constraints::{IntSolverActions, Propagator, circuit::CircuitGraph, reason_ty},
+	constraints::{
+		IntSolverActions, Propagator, circuit::CircuitGraph, meta_implied::ImpliedPropagator,
+		reason_ty,
+	},
 	solver::{engine::Engine, queue::PriorityLevel},
 };
 
@@ -169,6 +172,12 @@ impl<const SUBCIRCUIT: bool, I> CircuitScc<SUBCIRCUIT, I> {
 		);
 		solver.add_propagator(Box::new(Self::new(vars, offset)));
 	}
+}
+
+impl<const SUBCIRCUIT: bool, I> ImpliedPropagator for CircuitScc<SUBCIRCUIT, I> {
+	// The propagator can rely on its own changes, which only speculative check
+	// mode allows.
+	const SPECULATE: bool = true;
 }
 
 impl<const SUBCIRCUIT: bool, E, I> Propagator<E> for CircuitScc<SUBCIRCUIT, I>

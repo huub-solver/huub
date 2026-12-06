@@ -1,0 +1,20 @@
+{
+  "variables": {
+    "X_INTRODUCED_16_" : { "type" : "int", "domain" : [[0, 2]] },
+    "X_INTRODUCED_17_" : { "type" : "int", "domain" : [[0, 2]] },
+    "X_INTRODUCED_18_" : { "type" : "int", "domain" : [[0, 2]] },
+    "d" : { "type" : "int", "domain" : [[0, 2]] },
+    "b" : { "type" : "bool" }
+  },
+  "arrays": {
+    "X_INTRODUCED_22_" : { "a": [1, 1, 2] },
+    "s" : { "a": ["X_INTRODUCED_16_", "X_INTRODUCED_17_", "X_INTRODUCED_18_"] },
+    "X_INTRODUCED_20_" : { "a": [2, "d", 1] }
+  },
+  "constraints": [
+    { "id" : "huub_cumulative_imp", "args" : ["s", "X_INTRODUCED_20_", "X_INTRODUCED_22_", 2, "b"]}
+  ],
+  "output": ["d", "b", "s"],
+  "solve": { "method" : "satisfy" },
+  "version": "1.0"
+}
