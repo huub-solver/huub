@@ -43,8 +43,8 @@ use huub::{
 		flatzinc::{FlatZincError, FznIdent, HuubFlatZinc},
 	},
 	solver::{
-		AnyView, AssumptionChecker, SearchStrategy, Solution, Solver, Status, SwitchTrigger,
-		TerminationSignal, Valuation, View,
+		AnyView, AssumptionChecker, OptimizationStrategy, SearchStrategy, Solution, Solver, Status,
+		SwitchTrigger, TerminationSignal, Valuation, View,
 	},
 };
 use mimalloc::MiMalloc;
@@ -53,7 +53,7 @@ use tracing::{subscriber::set_default, warn};
 
 pub use crate::cli::Cli;
 use crate::{
-	cli::{CliReduceType, CliSearchStrategy, CliSearchTrigger},
+	cli::{CliOptimizationStrategy, CliReduceType, CliSearchStrategy, CliSearchTrigger},
 	trace::ReverseMap,
 };
 
@@ -263,7 +263,37 @@ impl<'a> Cli<'a> {
 			}
 		};
 
-		let (status, obj_val) = match meta.goal {
+		let optimization_strategy = match self.optimization_strategy {
+			CliOptimizationStrategy::BranchAndBound => OptimizationStrategy::BranchAndBound,
+			CliOptimizationStrategy::CoreGuided => OptimizationStrategy::CoreGuided,
+		};
+		// View of the objective of the FlatZinc instance, used to read the
+		// objective value of a solution.
+		let obj_dcn: Option<View<i64>> = match &fzn.solve.method {
+			Method::Minimize(lit) | Method::Maximize(lit) => Some(match lit {
+				Literal::Variable(v) => match meta.names[&v.cloned_key()] {
+					AnyView::Int(view) => view,
+					AnyView::Bool(view) => view.into(),
+				},
+				Literal::Int(i) => (*i).into(),
+				Literal::Bool(b) => i64::from(*b).into(),
+				_ => unreachable!("the objective is an integer expression"),
+			}),
+			Method::Satisfy => None,
+		};
+		// Branch-and-bound search places its bound on a single view, so it uses
+		// the objective variable of the instance. Core-guided search requires
+		// the terms that define the objective.
+		let goal = meta.goal.map(|goal| match optimization_strategy {
+			OptimizationStrategy::CoreGuided => goal,
+			_ => match goal {
+				Goal::Minimize(_) => Goal::Minimize(obj_dcn.unwrap().into()),
+				Goal::Maximize(_) => Goal::Maximize(obj_dcn.unwrap().into()),
+				_ => panic!("unknown optimization goal"),
+			},
+		});
+
+		let (status, obj_val) = match goal {
 			Some(goal) => {
 				if self.all_solutions {
 					warn!(
@@ -275,6 +305,7 @@ impl<'a> Cli<'a> {
 					let solve = slv
 						.solve()
 						.bind_using_clauses(true)
+						.optimization_strategy(optimization_strategy)
 						.on_solution(|sol| {
 							output!(
 								self.stdout,
@@ -301,15 +332,13 @@ impl<'a> Cli<'a> {
 						warn!(target: "solver", error = %err, "unable to set ctrl-c handler");
 					}
 
-					let obj_dcn = match goal {
-						Goal::Minimize(obj) | Goal::Maximize(obj) => obj,
-						_ => panic!("unknown optimization goal"),
-					};
+					let obj_dcn = obj_dcn.unwrap();
 					let mut last_obj = None;
 					let mut last_sol = String::new();
 					let solve = slv
 						.solve()
 						.bind_using_clauses(!self.all_optimal)
+						.optimization_strategy(optimization_strategy)
 						.on_solution(|sol| {
 							if last_obj == Some(obj_dcn.val(sol)) {
 								if !last_sol.is_empty() {
@@ -477,9 +506,74 @@ impl Display for SolutionWrap<'_> {
 
 #[cfg(test)]
 mod tests {
-	use huub::lower::{Lowerer, ReduceType};
+	use std::{fs::File, io::BufReader, path::Path};
+
+	use flatzinc_serde::FlatZinc;
+	use huub::{
+		lower::{Lowerer, ReduceType},
+		model::{
+			self,
+			deserialize::{
+				AnyView, Goal,
+				flatzinc::{FznIdent, HuubFlatZinc},
+			},
+			expressions::IntLinearExp,
+		},
+	};
 
 	use crate::cli::{Cli, CliReduceType};
+
+	/// Read the goal of the given instance in the corpus, and the model views
+	/// of the given FlatZinc identifiers.
+	fn corpus_goal(instance: &str, idents: &[&str]) -> (Goal<IntLinearExp>, Vec<model::View<i64>>) {
+		let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("corpus")
+			.join(format!("{instance}.fzn.json"));
+		let rdr = BufReader::new(File::open(path).unwrap());
+		let fzn: FlatZinc<FznIdent> = serde_json::from_reader(rdr).unwrap();
+		let (_, meta) = fzn.lower().to_model().unwrap();
+		let views = idents
+			.iter()
+			.map(|&ident| {
+				let (_, view) = meta
+					.names
+					.iter()
+					.find(|(key, _)| key.name == ident)
+					.unwrap();
+				match view {
+					AnyView::Int(view) => *view,
+					_ => panic!("`{ident}` is not an integer"),
+				}
+			})
+			.collect();
+		(meta.goal.unwrap(), views)
+	}
+
+	/// The goal of an instance that defines its objective using `int_lin_eq` is
+	/// the sum of the other terms of that constraint.
+	#[test]
+	fn goal_uses_linear_definition() {
+		let (goal, views) = corpus_goal(
+			"simple_sum",
+			&[
+				"X_INTRODUCED_0_",
+				"X_INTRODUCED_1_",
+				"X_INTRODUCED_2_",
+				"X_INTRODUCED_3_",
+				"_objective",
+			],
+		);
+		let expected: IntLinearExp = views[..4].iter().copied().sum();
+		assert_eq!(goal, Goal::Maximize(expected));
+	}
+
+	/// The goal of an instance without a linear definition of its objective is
+	/// the objective variable.
+	#[test]
+	fn goal_without_linear_definition() {
+		let (goal, views) = corpus_goal("jobshop_newspaper", &["objective"]);
+		assert_eq!(goal, Goal::Minimize(views[0].into()));
+	}
 
 	#[test]
 	fn reduce_type_conversion() {

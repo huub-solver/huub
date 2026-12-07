@@ -103,4 +103,29 @@ mod tests {
 	assert_optimal!(radiation_i6_9);
 	assert_optimal!(radiation_i8_9);
 	assert_optimal!(svrp_s4_v2_c3);
+
+	/// Tests that run the solver using core-guided optimization.
+	mod core_guided {
+		use crate::helpers::{FZN_COMPLETE, assert_all_optimal, assert_core, assert_same_optimum};
+
+		assert_all_optimal!(simple_sum, "--optimization-strategy", "core-guided");
+
+		assert_core!(
+			assume_minimize_boundary,
+			FZN_COMPLETE,
+			&["a", "x < 2"],
+			"--optimization-strategy",
+			"core-guided"
+		);
+
+		assert_same_optimum!(jobshop_newspaper);
+		assert_same_optimum!(mrcpsp_j10_10_1);
+		assert_same_optimum!(peaceable_queens_n5_q3);
+		assert_same_optimum!(portal_10_9_10);
+		assert_same_optimum!(radiation_i6_9);
+		assert_same_optimum!(radiation_i8_9);
+		assert_same_optimum!(rcpsp_01);
+		assert_same_optimum!(svrp_s4_v2_c3);
+		assert_same_optimum!(unbounded);
+	}
 }

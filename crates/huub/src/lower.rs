@@ -48,6 +48,7 @@ use crate::{
 		self, ConstraintId, Model,
 		decision::{Tier, integer::Domain},
 		deserialize::Goal,
+		expressions::linear::IntLinearExp,
 		initilization_context::ModelInitContext,
 		resolved::Resolved,
 		view::integer::IntView,
@@ -148,7 +149,7 @@ pub(crate) struct LowererComplete<Origin = ()> {
 	/// Use the [`positive_polarity`](Lowerer::positive_polarity) and
 	/// [`negative_polarity`](Lowerer::negative_polarity) builder setters rather
 	/// than setting this directly.
-	objective: Option<Goal<model::View<IntVal>>>,
+	objective: Option<Goal<IntLinearExp>>,
 }
 
 /// Actions that can be performed when reformulating a [`Model`] object into a
@@ -309,23 +310,37 @@ impl GoalPolarity {
 	fn process(
 		model: &mut Model,
 		constraints: &[Option<BoxedConstraint>],
-		goal: Goal<model::View<IntVal>>,
+		goal: Goal<IntLinearExp>,
 	) {
-		// Record the polarity of the objective itself, and seed the walk from
-		// its underlying integer decision.
 		let (obj, dir) = match goal {
 			Goal::Maximize(obj) => (obj, Polarity::Positive),
 			Goal::Minimize(obj) => (obj, Polarity::Negative),
 		};
-		model.observe_int_polarity(obj, Tier::Objective, dir);
-		let IntView::Linear(lin) = obj.resolve_alias(model).into_inner().0 else {
-			return;
-		};
-		let start = Resolved(lin.var);
-		let start_dir = if lin.scale.get() < 0 { !dir } else { dir };
+		// Record the polarity of each term of the objective, and seed the walk
+		// from the underlying integer decisions. The terms are visited in a
+		// fixed order to keep the result deterministic.
+		let mut terms: Vec<(model::View<IntVal>, IntVal)> = obj
+			.terms
+			.into_iter()
+			.filter(|&(_, coeff)| coeff != 0)
+			.collect();
+		terms.sort_unstable_by_key(|&(view, _)| match view.0 {
+			IntView::Linear(lin) => (0, lin.var.idx()),
+			_ => (1, 0),
+		});
 		let mut walk = GoalPolarity::default();
-		let _ = walk.visited.insert((start.clone(), start_dir));
-		walk.queue.push_back((start, start_dir, None));
+		for (view, coeff) in terms {
+			let dir = if coeff < 0 { !dir } else { dir };
+			model.observe_int_polarity(view, Tier::Objective, dir);
+			let IntView::Linear(lin) = view.resolve_alias(model).into_inner().0 else {
+				continue;
+			};
+			let start = Resolved(lin.var);
+			let start_dir = if lin.scale.get() < 0 { !dir } else { dir };
+			if walk.visited.insert((start.clone(), start_dir)) {
+				walk.queue.push_back((start, start_dir, None));
+			}
+		}
 
 		let mut constraint_ids: Vec<ConstraintId> = Vec::new();
 		while let Some((input, input_polarity, discovering)) = walk.queue.pop_front() {
@@ -607,7 +622,7 @@ impl<State: lowerer::State> Lowerer<&mut Model, State> {
 
 impl<Origin, State: lowerer::State> Lowerer<Origin, State> {
 	/// Indicate that the search should prefer smaller values for the given
-	/// objective view (e.g. a minimization objective), biasing the polarity of
+	/// objective (e.g. a minimization objective), biasing the polarity of
 	/// the decision variables that compose it toward smaller values at
 	/// objective priority.
 	///
@@ -616,16 +631,16 @@ impl<Origin, State: lowerer::State> Lowerer<Origin, State> {
 	/// intended objective.
 	pub fn negative_polarity(
 		self,
-		objective: model::View<IntVal>,
+		objective: impl Into<IntLinearExp>,
 	) -> Lowerer<Origin, lowerer::SetObjective<State>>
 	where
 		State::Objective: lowerer::IsUnset,
 	{
-		self.objective(Goal::Minimize(objective))
+		self.objective(Goal::Minimize(objective.into()))
 	}
 
 	/// Indicate that the search should prefer larger values for the given
-	/// objective view (e.g. a maximization objective), biasing the polarity of
+	/// objective (e.g. a maximization objective), biasing the polarity of
 	/// the decision variables that compose it toward larger values at objective
 	/// priority.
 	///
@@ -634,12 +649,12 @@ impl<Origin, State: lowerer::State> Lowerer<Origin, State> {
 	/// intended objective.
 	pub fn positive_polarity(
 		self,
-		objective: model::View<IntVal>,
+		objective: impl Into<IntLinearExp>,
 	) -> Lowerer<Origin, lowerer::SetObjective<State>>
 	where
 		State::Objective: lowerer::IsUnset,
 	{
-		self.objective(Goal::Maximize(objective))
+		self.objective(Goal::Maximize(objective.into()))
 	}
 }
 
@@ -675,7 +690,10 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			vivification: complete.vivification,
 			// Use the parsed optimization goal to bias polarity, unless an
 			// explicit objective was set on the builder.
-			objective: complete.objective.or(meta.goal),
+			objective: complete.objective.or(meta.goal_view.map(|goal| match goal {
+				Goal::Minimize(obj) => Goal::Minimize(obj.into()),
+				Goal::Maximize(obj) => Goal::Maximize(obj.into()),
+			})),
 		}
 		.into_solver_internal()?;
 		if let Some(branching) = meta.branching {
@@ -687,8 +705,8 @@ impl<State: lowerer::State> Lowerer<Result<FlatZincLowerData, FlatZincError>, St
 			.map(|(k, v)| (k, map.get_any(&mut slv, v)))
 			.collect();
 		let goal = meta.goal.map(|g| match g {
-			Goal::Minimize(v) => Goal::Minimize(map.get(&mut slv, v)),
-			Goal::Maximize(v) => Goal::Maximize(map.get(&mut slv, v)),
+			Goal::Minimize(v) => Goal::Minimize(map.get_linear(&mut slv, &v)),
+			Goal::Maximize(v) => Goal::Maximize(map.get_linear(&mut slv, &v)),
 		});
 		let assumptions = meta
 			.assumptions
@@ -1146,6 +1164,27 @@ impl LoweringMap {
 			}
 		}
 	}
+
+	/// Map a linear expression over model views to the equivalent linear
+	/// expression over solver views.
+	///
+	/// This is generally used to give the objective of a [`Model`] to
+	/// [`Solver::solve`].
+	pub fn get_linear<Ctx>(
+		&self,
+		ctx: &mut Ctx,
+		exp: &IntLinearExp,
+	) -> IntLinearExp<solver::View<IntVal>>
+	where
+		Ctx: ReasoningContext<Atom = solver::View<bool>> + ?Sized,
+		solver::View<IntVal>: IntDecisionActions<Ctx>,
+	{
+		let mut result = IntLinearExp::from(exp.offset);
+		for (&view, &coeff) in &exp.terms {
+			result.add_scaled(self.get_int(ctx, view), coeff);
+		}
+		result
+	}
 }
 
 impl LoweringMapBuilder {
@@ -1585,6 +1624,34 @@ mod tests {
 			model.bool_vars[ri].polarity.resolve(),
 			Some(Polarity::Negative)
 		);
+	}
+
+	/// A linear objective `2a - b + c` gives each of its terms a polarity:
+	/// minimizing it prefers `a` and `c` small and `b` large. The walk then
+	/// continues from `c` into `d` through `d - c <= 0`.
+	#[test]
+	fn polarity_objective_linear_expression() {
+		let mut model = Model::default();
+		let a = model.new_int_decision(1..=5);
+		let b = model.new_int_decision(1..=5);
+		let c = model.new_int_decision(1..=5);
+		let d = model.new_int_decision(1..=5);
+		model.linear(d - c).le(0).post().unwrap();
+
+		let idx = int_decision_index;
+		let (ai, bi, ci, di) = (idx(a), idx(b), idx(c), idx(d));
+		let objective = a * 2 - b + c + 3;
+		let (_slv, _map): (Solver, _) = model
+			.lower()
+			.negative_polarity(objective)
+			.to_solver()
+			.unwrap();
+
+		let pol = |i: usize| model.int_vars[i].polarity.resolve();
+		assert_eq!(pol(ai), Some(Polarity::Negative), "a");
+		assert_eq!(pol(bi), Some(Polarity::Positive), "b");
+		assert_eq!(pol(ci), Some(Polarity::Negative), "c");
+		assert_eq!(pol(di), Some(Polarity::Negative), "d");
 	}
 
 	/// Minimizing `-x` should prefer larger `x`; the negative scale of the

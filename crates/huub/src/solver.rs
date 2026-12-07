@@ -35,7 +35,7 @@ use pindakaas::{
 	},
 };
 use rangelist::IntervalIterator;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{debug, warn};
 
 pub use crate::solver::{
@@ -51,8 +51,9 @@ use crate::{
 		IntInspectionActions, PostingActions, PropagationActions, PropagationContext,
 		ReasoningContext, ReasoningEngine, Trailed, TrailingActions,
 	},
-	constraints::{BoxedPropagator, Nogood, Propagator},
+	constraints::{BoxedPropagator, Nogood, Propagator, int_linear::IntLinearLessEqBounds},
 	helpers::bytes::Bytes,
+	model::expressions::linear::IntLinearExp,
 	solver::{
 		branchers::BoxedBrancher,
 		decision::integer::{DirectStorage, IntDecision, LazyOrderStorage, OrderStorage},
@@ -83,6 +84,26 @@ pub struct CollectSolutionsIn<'a, View: Valuation> {
 	store: &'a mut Vec<Vec<View::Val>>,
 }
 
+/// An objective term that is tracked during core-guided optimization.
+#[derive(Clone, Copy, Debug)]
+struct CoreTerm {
+	/// The view of which the value is to be minimized.
+	view: View<IntVal>,
+	/// The (strictly positive) weight of the view in the objective.
+	weight: IntVal,
+	/// The greatest value of the view that is not yet proven to be exceeded.
+	///
+	/// Every solution (under the assumptions of the solve call) gives the view
+	/// a value of at least this threshold.
+	threshold: IntVal,
+	/// The greatest value in the root domain of the view.
+	max: IntVal,
+}
+
+/// Type used for the intermediate values of objective computations, which
+/// might not fit in an [`IntVal`].
+type DoubleIntVal = i128;
+
 /// Statistics related to the initialization of the solver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InitStatistics {
@@ -107,6 +128,16 @@ pub enum IntLitMeaning {
 	Less(IntVal),
 }
 
+/// A linear objective in a normal form: a list of unscaled views with non-zero
+/// coefficients, and a constant.
+#[derive(Clone, Debug)]
+struct LinearObjective {
+	/// The views that are summed, each with its non-zero coefficient.
+	terms: Vec<(View<IntVal>, IntVal)>,
+	/// The constant that is added to the sum.
+	offset: IntVal,
+}
+
 /// Strategy used to create SAT literals for complex decision variables.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[non_exhaustive]
@@ -122,6 +153,28 @@ pub enum LiteralStrategy {
 ///
 /// Note that this checker will always return false.
 pub(crate) struct NoAssumptions;
+
+/// The algorithm used to find an optimal solution.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum OptimizationStrategy {
+	/// Search for a solution, and then repeatedly search for a solution with a
+	/// better objective value, until no better solution exists.
+	#[default]
+	BranchAndBound,
+	/// Search for a first solution, and then repeatedly search under the
+	/// assumption that no term of the objective exceeds its current threshold.
+	///
+	/// Each failed search gives a core: a set of terms of which at least one
+	/// must exceed its threshold. The core raises the lower bound of the
+	/// objective, and it is replaced in the objective by a new decision
+	/// variable that bounds the combined excess of its terms. The search stops
+	/// when the lower bound reaches the value of the best solution.
+	///
+	/// The new decision variables and their defining propagators stay in the
+	/// solver after the solve call. They do not remove any solution.
+	CoreGuided,
+}
 
 /// Preferred search direction for an integer decision variable.
 ///
@@ -139,6 +192,10 @@ pub enum Polarity {
 	/// Prefer smaller values (push the variable toward its lower bound).
 	Negative,
 }
+
+/// An [`AssumptionChecker`] that reports the assumptions that were recorded
+/// as failed during a search that consists of multiple SAT searches.
+struct RecordedFailures(FxHashSet<RawLit>);
 
 /// The overarching search strategy used by the solver.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -197,9 +254,12 @@ pub trait SolutionCallback {
 			/// - **[`.satisfy()`][SolveArgs::satisfy]**: search for any satisfying
 			///   assignment.
 			/// - **[`.minimize(obj)`][SolveArgs::minimize]**: find the assignment
-			///   minimizing `obj` via branch-and-bound.
+			///   minimizing `obj`.
 			/// - **[`.maximize(obj)`][SolveArgs::maximize]**: find the assignment
-			///   maximizing `obj` via branch-and-bound.
+			///   maximizing `obj`.
+			///
+			/// The optimization algorithm is selected using
+			/// [`.optimization_strategy(...)`][SolveArgs::optimization_strategy].
 		}
 	),
   generics(setters(name = "with_{}", vis = "")),
@@ -283,7 +343,15 @@ where
 	///
 	/// Note: This setting is ignored if `all_solutions` is set, in which case
 	/// assumptions are always used to ensure no-good clauses work correctly.
+	/// It is also ignored by [`OptimizationStrategy::CoreGuided`], which never
+	/// restricts the search space permanently.
 	bind_using_clauses: Option<bool>,
+	/// The algorithm used by `.minimize()` and `.maximize()` to find an optimal
+	/// solution.
+	///
+	/// This setting has no effect on `.satisfy()`.
+	#[builder(default)]
+	optimization_strategy: OptimizationStrategy,
 }
 
 /// The main solver object that is used to interact with the LCG solver.
@@ -349,6 +417,386 @@ pub enum SwitchTrigger {
 /// Type alias for a signal given by callbacks to the [`Solver`] to indicate
 /// whether it should terminate.
 pub type TerminationSignal = pindakaas::solver::TermSignal;
+
+/// Find a solution that minimizes `objective` using branch-and-bound search:
+/// each solution adds the requirement that the next solution is strictly
+/// better.
+///
+/// The view `bound` must be at least the value of `objective` in every
+/// solution, and it must be able to take the value of `objective`.
+#[expect(clippy::too_many_arguments, reason = "internal search procedure")]
+fn minimize_branch_and_bound<Sat, S, F>(
+	solver: &mut Solver<Sat>,
+	objective: &LinearObjective,
+	bound: View<IntVal>,
+	assumptions: &[RawLit],
+	on_solution: &mut Option<S>,
+	on_failure: Option<F>,
+	all_solutions: Option<&[AnyView]>,
+	vals: &mut [Value],
+	bind_using_clauses: bool,
+) -> (Status, Option<IntVal>)
+where
+	Sat: ExternalPropagation + Assumptions,
+	S: SolutionCallback,
+	F: FnOnce(&dyn AssumptionChecker),
+{
+	use Status::*;
+
+	// The lower bound of the objective must come from the root state, and not
+	// from the final state of an earlier search.
+	solver.unwind_to_root();
+	let mut obj_curr = None;
+	let obj_bound = bound.min(solver);
+	let mut obj_assump = None;
+
+	debug!(target: "solver", obj_bound, "start branch and bound");
+	loop {
+		solver.rewind_to_search();
+		let result = solver
+			.sat
+			.solve_assuming(assumptions.iter().cloned().chain(obj_assump));
+		match result {
+			SatSolveResult::Satisfied(ref sol) => {
+				let sol = Solution {
+					sat: sol,
+					state: &solver.engine.borrow().state,
+				};
+				obj_curr = Some(report_solution(
+					sol,
+					objective,
+					on_solution,
+					all_solutions,
+					vals,
+				));
+				debug!(
+					target: "solver",
+					?obj_curr,
+					obj_bound,
+					"sat solve result"
+				);
+			}
+			// Latest SAT solve was unsatisfiable:
+			// - If no previous solution was found, then the problem doesn't
+			//   have any feasible solutions.
+			// - If a previous solution was found, then the current bound is the
+			//   best solution under the current constraints and assumptions.
+			SatSolveResult::Unsatisfiable(fail) => {
+				if let Some(on_failure) = on_failure {
+					on_failure(&fail);
+				}
+				return if obj_curr.is_none() {
+					(Unsatisfiable, None)
+				} else {
+					(Complete, obj_curr)
+				};
+			}
+			// Latest SAT solve returned unknown: this indicates that the
+			// solver reached a search limit.
+			// We return `Satisfied` if we found at least one solution,
+			// and `Unknown` if we didn't find any solutions yet.
+			SatSolveResult::Unknown => {
+				return if obj_curr.is_none() {
+					(Unknown, None)
+				} else {
+					(Satisfied, obj_curr)
+				};
+			}
+		}
+		drop(result);
+
+		if obj_curr == Some(obj_bound) {
+			if let Some(on_failure) = on_failure {
+				on_failure(&NoAssumptions);
+			}
+			return (Complete, obj_curr);
+		}
+		let bound_lit = bound.lit(solver, IntLitMeaning::Less(obj_curr.unwrap()));
+		debug!(
+			target: "solver",
+			clause = bind_using_clauses,
+			lit = i32::from({
+				let BoolView::Lit(l) = bound_lit.0 else {
+					unreachable!()
+				};
+				l.0
+			}),
+			"add objective bound"
+		);
+		if bind_using_clauses {
+			solver.add_clause([bound_lit]).unwrap();
+		} else {
+			let BoolView::Lit(l) = bound_lit.0 else {
+				unreachable!()
+			};
+			obj_assump = Some(l.0);
+		}
+	}
+}
+
+/// Find a solution that minimizes `objective` using core-guided search.
+///
+/// See [`OptimizationStrategy::CoreGuided`] for a description of the
+/// algorithm, which follows the integer variant of the OLL algorithm described
+/// by Gange, Berg, Demirović, and Stuckey in "Core-Guided and Core-Boosted
+/// Search for CP" (CPAIOR 2020).
+fn minimize_core_guided<Sat, S, F>(
+	solver: &mut Solver<Sat>,
+	objective: &LinearObjective,
+	assumptions: &[RawLit],
+	on_solution: &mut Option<S>,
+	on_failure: Option<F>,
+	all_solutions: Option<&[AnyView]>,
+	vals: &mut [Value],
+) -> (Status, Option<IntVal>)
+where
+	Sat: ExternalPropagation + Assumptions,
+	S: SolutionCallback,
+	F: FnOnce(&dyn AssumptionChecker),
+{
+	use Status::*;
+
+	// Rewrite the objective to `offset + sum(weight * view)` with strictly
+	// positive weights. The thresholds start at the root lower bounds, so
+	// `offset + sum(weight * threshold)` is a lower bound of the objective.
+	solver.unwind_to_root();
+	let mut offset = DoubleIntVal::from(objective.offset);
+	let mut terms = Vec::with_capacity(objective.terms.len());
+	for &(view, coeff) in &objective.terms {
+		let (view, weight) = if coeff < 0 {
+			let weight = coeff
+				.checked_neg()
+				.expect("the coefficients of the objective fit in an `IntVal`");
+			(-view, weight)
+		} else {
+			(view, coeff)
+		};
+		let (min, max) = view.bounds(solver);
+		if min == max {
+			offset += DoubleIntVal::from(weight) * DoubleIntVal::from(min);
+		} else {
+			terms.push(CoreTerm {
+				view,
+				weight,
+				threshold: min,
+				max,
+			});
+		}
+	}
+
+	// Only terms with at least the weight `stratum` are assumed to stay at
+	// their threshold. This finds the cores of the heaviest terms first.
+	let mut stratum = terms.iter().map(|t| t.weight).max().unwrap_or(0);
+	// The assumptions of the caller that occurred in any core.
+	let mut failed = FxHashSet::default();
+	// Whether a threshold depends on the assumptions of the caller. From that
+	// point on, the excess of a core is not known to be globally positive.
+	let mut conditional = false;
+	let mut best: Option<IntVal> = None;
+
+	debug!(target: "solver", "start core-guided search");
+	let status = loop {
+		let lower_bound = terms.iter().fold(offset, |acc, t| {
+			acc + DoubleIntVal::from(t.weight) * DoubleIntVal::from(t.threshold)
+		});
+		if best.is_some_and(|b| DoubleIntVal::from(b) <= lower_bound) {
+			break Complete;
+		}
+
+		// The first search finds a solution without any objective assumptions.
+		let mut active: Vec<(usize, RawLit)> = Vec::new();
+		let mut exceeded = None;
+		if best.is_some() {
+			for (i, t) in terms.iter().enumerate() {
+				if t.weight < stratum || t.threshold >= t.max {
+					continue;
+				}
+				match t.view.lit(solver, IntLitMeaning::Less(t.threshold + 1)).0 {
+					BoolView::Lit(l) => active.push((i, l.0)),
+					// The view can no longer exceed its threshold.
+					BoolView::Const(true) => {}
+					BoolView::Const(false) => {
+						exceeded = Some(i);
+						break;
+					}
+				}
+			}
+		}
+		if let Some(i) = exceeded {
+			// The view exceeds its threshold in the root domain, which is a
+			// core of a single term.
+			terms[i].threshold += 1;
+			continue;
+		}
+
+		solver.rewind_to_search();
+		let result = solver.sat.solve_assuming(
+			assumptions
+				.iter()
+				.copied()
+				.chain(active.iter().map(|&(_, lit)| lit)),
+		);
+		let (core, failed_now): (Vec<usize>, Vec<RawLit>) = match result {
+			SatSolveResult::Satisfied(ref sol) => {
+				let sol = Solution {
+					sat: sol,
+					state: &solver.engine.borrow().state,
+				};
+				let obj = objective.val(sol);
+				debug_assert!(DoubleIntVal::from(obj) >= lower_bound);
+				debug!(
+					target: "solver",
+					obj,
+					lower_bound = lower_bound as i64,
+					"sat solve result"
+				);
+				let first = best.is_none();
+				if best.is_none_or(|b| obj < b) {
+					best = Some(report_solution(
+						sol,
+						objective,
+						on_solution,
+						all_solutions,
+						vals,
+					));
+				}
+				if DoubleIntVal::from(obj) <= lower_bound {
+					break Complete;
+				}
+				if !first {
+					// The solution exceeds the threshold of a term that was not
+					// assumed, so include the terms of the next stratum.
+					stratum = terms
+						.iter()
+						.filter(|t| t.weight < stratum && t.threshold < t.max)
+						.map(|t| t.weight)
+						.max()
+						.expect(
+							"a solution that exceeds no threshold has the lower bound as its objective value",
+						);
+				}
+				continue;
+			}
+			SatSolveResult::Unsatisfiable(ref fail) => {
+				if best.is_none() {
+					if let Some(on_failure) = on_failure {
+						on_failure(fail);
+					}
+					return (Unsatisfiable, None);
+				}
+				(
+					active
+						.iter()
+						.filter(|&&(_, lit)| FailedAssumptions::fail(fail, lit))
+						.map(|&(i, _)| i)
+						.collect(),
+					assumptions
+						.iter()
+						.copied()
+						.filter(|&lit| FailedAssumptions::fail(fail, lit))
+						.collect(),
+				)
+			}
+			SatSolveResult::Unknown => {
+				break if best.is_none() { Unknown } else { Satisfied };
+			}
+		};
+		drop(result);
+		debug!(
+			target: "solver",
+			size = core.len(),
+			lower_bound = lower_bound as i64,
+			"core found"
+		);
+		let global = failed_now.is_empty();
+		conditional |= !global;
+		failed.extend(failed_now);
+
+		match core[..] {
+			// The best solution satisfies the assumptions of the caller, and
+			// the search added only definitions and implied clauses.
+			[] => unreachable!("a failed search has a core while a solution is known"),
+			[i] => {
+				let term = &mut terms[i];
+				term.threshold += 1;
+				if global {
+					// The view exceeds its old threshold in every solution.
+					let lit = term
+						.view
+						.lit(solver, IntLitMeaning::GreaterEq(term.threshold));
+					let res = solver.add_clause([lit]);
+					debug_assert!(res.is_ok());
+				}
+			}
+			_ => {
+				// At least one view of the core exceeds its threshold. Move the
+				// smallest weight of the core to a new decision that bounds the
+				// combined excess of the views, which is at least one.
+				let weight = core.iter().map(|&i| terms[i].weight).min().unwrap();
+				let mut sum_thresholds: DoubleIntVal = 0;
+				let mut max_excess: DoubleIntVal = 0;
+				let mut views = Vec::with_capacity(core.len() + 1);
+				for &i in &core {
+					let term = &mut terms[i];
+					term.weight -= weight;
+					sum_thresholds += DoubleIntVal::from(term.threshold);
+					max_excess += DoubleIntVal::from(term.max) - DoubleIntVal::from(term.threshold);
+					views.push(term.view);
+				}
+				offset += DoubleIntVal::from(weight) * sum_thresholds;
+				let max = IntVal::try_from(max_excess).unwrap_or(IntVal::MAX);
+
+				// The propagator must subscribe to the root state of the views.
+				solver.unwind_to_root();
+				let excess = solver
+					.new_int_decision(0..=max)
+					.polarity(Polarity::Negative)
+					.view();
+				views.push(-excess);
+				IntLinearLessEqBounds::post(solver, views, sum_thresholds);
+				if !conditional {
+					let lit = excess.lit(solver, IntLitMeaning::GreaterEq(1));
+					let res = solver.add_clause([lit]);
+					debug_assert!(res.is_ok());
+				}
+				terms.push(CoreTerm {
+					view: excess,
+					weight,
+					threshold: 1,
+					max,
+				});
+				terms.retain(|t| t.weight > 0);
+			}
+		}
+	};
+
+	if status == Complete
+		&& let Some(on_failure) = on_failure
+	{
+		on_failure(&RecordedFailures(failed));
+	}
+	(status, best)
+}
+
+/// Give the solution to the solution callback, store the values of the
+/// `all_solutions` views in `vals`, and return the objective value.
+fn report_solution<S: SolutionCallback>(
+	sol: Solution<'_>,
+	objective: &LinearObjective,
+	on_solution: &mut Option<S>,
+	all_solutions: Option<&[AnyView]>,
+	vals: &mut [Value],
+) -> IntVal {
+	if let Some(callback) = on_solution {
+		callback.on_solution(sol);
+	}
+	if let Some(vars) = all_solutions {
+		for (i, v) in vars.iter().enumerate() {
+			vals[i] = Valuation::val(v, sol);
+		}
+	}
+	objective.val(sol)
+}
 
 /// Helper function that calls [`tracing::debug!`] on learned clauses.
 ///
@@ -440,6 +888,77 @@ impl Not for IntLitMeaning {
 	}
 }
 
+impl LinearObjective {
+	/// Return a view that is at least the value of the objective in every
+	/// solution, and that can take the value of the objective.
+	///
+	/// If the objective has more than one term, then this adds a new decision
+	/// variable and its defining propagator to the solver.
+	fn bound_view<Sat: ExternalPropagation>(&self, solver: &mut Solver<Sat>) -> View<IntVal> {
+		match self.terms[..] {
+			[] => self.offset.into(),
+			[(view, coeff)] => view * NonZero::new(coeff).unwrap() + self.offset,
+			_ => {
+				// The bounds and the propagator must use the root state.
+				solver.unwind_to_root();
+				let mut min = DoubleIntVal::from(self.offset);
+				let mut max = min;
+				for &(view, coeff) in &self.terms {
+					let (lb, ub) = view.bounds(solver);
+					let a = DoubleIntVal::from(coeff) * DoubleIntVal::from(lb);
+					let b = DoubleIntVal::from(coeff) * DoubleIntVal::from(ub);
+					min += a.min(b);
+					max += a.max(b);
+				}
+				let min = IntVal::try_from(min)
+					.expect("the lower bound of the objective fits in an `IntVal`");
+				let max = IntVal::try_from(max)
+					.expect("the upper bound of the objective fits in an `IntVal`");
+				if min == max {
+					return min.into();
+				}
+				let bound = solver
+					.new_int_decision(min..=max)
+					.polarity(Polarity::Negative)
+					.view();
+				IntLinearLessEqBounds::post(
+					solver,
+					self.terms
+						.iter()
+						.map(|&(view, coeff)| view * NonZero::new(coeff).unwrap())
+						.chain([-bound]),
+					-DoubleIntVal::from(self.offset),
+				);
+				bound
+			}
+		}
+	}
+
+	/// Return the value of the objective in the given solution.
+	fn val(&self, sol: Solution<'_>) -> IntVal {
+		let val = self
+			.terms
+			.iter()
+			.fold(DoubleIntVal::from(self.offset), |acc, (view, coeff)| {
+				acc + DoubleIntVal::from(*coeff) * DoubleIntVal::from(Valuation::val(view, sol))
+			});
+		IntVal::try_from(val).expect("the objective value fits in an `IntVal`")
+	}
+}
+
+impl From<IntLinearExp<View<IntVal>>> for LinearObjective {
+	fn from(exp: IntLinearExp<View<IntVal>>) -> Self {
+		Self {
+			terms: exp
+				.terms
+				.into_iter()
+				.filter(|&(_, coeff)| coeff != 0)
+				.collect(),
+			offset: exp.offset,
+		}
+	}
+}
+
 impl AssumptionChecker for NoAssumptions {
 	fn fail(&self, bv: View<bool>) -> bool {
 		matches!(bv.0, BoolView::Const(false))
@@ -453,6 +972,16 @@ impl Not for Polarity {
 		match self {
 			Polarity::Positive => Polarity::Negative,
 			Polarity::Negative => Polarity::Positive,
+		}
+	}
+}
+
+impl AssumptionChecker for RecordedFailures {
+	fn fail(&self, bv: View<bool>) -> bool {
+		match bv.0 {
+			BoolView::Lit(lit) => self.0.contains(&lit.0),
+			BoolView::Const(false) => true,
+			BoolView::Const(true) => false,
 		}
 	}
 }
@@ -534,13 +1063,17 @@ where
 	}
 
 	/// Find a solution that maximizes the given objective expression.
-	pub fn maximize(self, objective: impl Into<View<IntVal>>) -> (Status, Option<IntVal>)
+	///
+	/// See [`minimize`](Self::minimize) for the details of the search.
+	pub fn maximize(
+		self,
+		objective: impl Into<IntLinearExp<View<IntVal>>>,
+	) -> (Status, Option<IntVal>)
 	where
 		Sat: ExternalPropagation + Assumptions,
 		State::Solver: solve_args::IsSet,
 	{
-		let objective = objective.into();
-		let (status, opt) = self.minimize(-objective);
+		let (status, opt) = self.minimize(-objective.into());
 		(status, opt.map(|v| -v))
 	}
 
@@ -595,9 +1128,25 @@ where
 	}
 
 	/// Find a solution that minimizes the given objective expression.
-	/// Implements branch-and-bound search, iteratively improving the solution
-	/// until proven optimal.
-	pub fn minimize(self, objective: impl Into<View<IntVal>>) -> (Status, Option<IntVal>)
+	///
+	/// The objective is a linear expression over integer views. A single
+	/// [`View<IntVal>`] is also accepted. The search algorithm is selected
+	/// using [`optimization_strategy`](Self::optimization_strategy), and
+	/// defaults to [`OptimizationStrategy::BranchAndBound`].
+	///
+	/// If the objective has more than one term, then branch-and-bound search
+	/// (and the enumeration of all optimal solutions) adds a decision variable
+	/// to the solver that bounds the value of the objective. This decision
+	/// variable stays in the solver after the solve call.
+	///
+	/// # Panics
+	///
+	/// Panics if a bound of the objective, or the objective value of a
+	/// solution, does not fit in an `i64`.
+	pub fn minimize(
+		self,
+		objective: impl Into<IntLinearExp<View<IntVal>>>,
+	) -> (Status, Option<IntVal>)
 	where
 		Sat: ExternalPropagation + Assumptions,
 		State::Solver: solve_args::IsSet,
@@ -612,6 +1161,7 @@ where
 			on_failure,
 			all_solutions,
 			bind_using_clauses,
+			optimization_strategy,
 		} = self.finalize_internal();
 		let mut bind_using_clauses = bind_using_clauses.unwrap_or(false);
 		if bind_using_clauses && all_solutions.is_some() {
@@ -635,116 +1185,63 @@ where
 			return (Unsatisfiable, None);
 		};
 
-		// Start branch and bound loop
-		let objective = objective.into();
-		let mut obj_curr = None;
-		let obj_bound = objective.min(solver);
-		let mut obj_assump = None;
+		let objective = LinearObjective::from(objective.into());
 		let mut vals: Vec<Value> = vec![Value::Int(0); all_solutions.as_ref().map_or(0, Vec::len)];
-
-		debug!(target: "solver", obj_bound, "start branch and bound");
-		let (status, obj) = loop {
-			let result = solver
-				.sat
-				.solve_assuming(assumptions.iter().cloned().chain(obj_assump));
-			match result {
-				SatSolveResult::Satisfied(ref sol) => {
-					let sol = Solution {
-						sat: sol,
-						state: &solver.engine.borrow().state,
-					};
-					obj_curr = Some(Valuation::val(&objective, sol));
-					if let Some(callback) = &mut on_solution {
-						callback.on_solution(sol);
-					}
-					if let Some(vars) = &all_solutions {
-						for (i, v) in vars.iter().enumerate() {
-							vals[i] = Valuation::val(v, sol);
-						}
-					}
-					debug!(
-						target: "solver",
-						?obj_curr,
-						obj_bound,
-						"sat solve result"
-					);
-				}
-				// Latest SAT solve was unsatisfiable:
-				// - If no previous solution was found, then the problem doesn't
-				//   have any feasible solutions.
-				// - If a previous solution was found, then the current bound is
-				//   the best solution under the current constraints and
-				//   assumptions.
-				SatSolveResult::Unsatisfiable(fail) => {
-					if let Some(on_failure) = on_failure {
-						on_failure(&fail);
-					}
-					break if obj_curr.is_none() {
-						(Unsatisfiable, None)
-					} else {
-						(Complete, obj_curr)
-					};
-				}
-				// Latest SAT solve returned unknown: this indicates that the
-				// solver reached a search limit.
-				// We return `Satisfied` if we found at least one solution,
-				// and `Unknown` if we didn't find any solutions yet.
-				SatSolveResult::Unknown => {
-					break if obj_curr.is_none() {
-						(Unknown, None)
-					} else {
-						(Satisfied, obj_curr)
-					};
-				}
-			}
-			drop(result);
-
-			if obj_curr == Some(obj_bound) {
-				if let Some(on_failure) = on_failure {
-					on_failure(&NoAssumptions);
-				}
-				break (Complete, obj_curr);
-			} else {
-				let bound_lit = objective.lit(solver, IntLitMeaning::Less(obj_curr.unwrap()));
-				debug!(
-					target: "solver",
-					clause = bind_using_clauses,
-					lit = i32::from({
-						let BoolView::Lit(l) = bound_lit.0 else {
-							unreachable!()
-						};
-						l.0
-					}),
-					"add objective bound"
+		let (status, obj_curr, bound) = match optimization_strategy {
+			OptimizationStrategy::BranchAndBound => {
+				let bound = objective.bound_view(solver);
+				let (status, obj) = minimize_branch_and_bound(
+					solver,
+					&objective,
+					bound,
+					&assumptions,
+					&mut on_solution,
+					on_failure,
+					all_solutions.as_deref(),
+					&mut vals,
+					bind_using_clauses,
 				);
-				if bind_using_clauses {
-					solver.add_clause([bound_lit]).unwrap();
-				} else {
-					let BoolView::Lit(l) = bound_lit.0 else {
-						unreachable!()
-					};
-					obj_assump = Some(l.0);
-				}
+				(status, obj, Some(bound))
+			}
+			OptimizationStrategy::CoreGuided => {
+				let (status, obj) = minimize_core_guided(
+					solver,
+					&objective,
+					&assumptions,
+					&mut on_solution,
+					on_failure,
+					all_solutions.as_deref(),
+					&mut vals,
+				);
+				(status, obj, None)
 			}
 		};
-		if all_solutions.is_none() || status != Complete {
-			return (status, obj);
+		// The search can end without a use of the SAT solver after the engine
+		// was shown its root state.
+		solver.rewind_to_search();
+		let Some(vars) = all_solutions else {
+			return (status, obj_curr);
+		};
+		if status != Complete {
+			return (status, obj_curr);
 		}
 
 		// Continue to look for all other solutions with the same objective
 		// value. Solutions already visited are added as (permanent) no-good
 		// clauses.
-		let vars = all_solutions.unwrap();
-		let BoolView::Lit(opt_lit) = objective
-			.lit(solver, IntLitMeaning::Eq(obj_curr.unwrap()))
-			.0
-		else {
-			unreachable!()
-		};
-		assumptions.push(opt_lit.0);
+		let bound = bound.unwrap_or_else(|| objective.bound_view(solver));
+		match bound.lit(solver, IntLitMeaning::Eq(obj_curr.unwrap())).0 {
+			BoolView::Lit(opt_lit) => assumptions.push(opt_lit.0),
+			// The objective can only take the optimal value.
+			BoolView::Const(true) => {}
+			BoolView::Const(false) => {
+				unreachable!("the optimal value is in the domain of the objective")
+			}
+		}
 		loop {
 			solver.add_solution_nogood(&vars, &vals).unwrap();
 
+			solver.rewind_to_search();
 			let result = solver.sat.solve_assuming(assumptions.clone());
 			match result {
 				SatSolveResult::Satisfied(ref sol) => {
@@ -752,17 +1249,16 @@ where
 						sat: sol,
 						state: &solver.engine.borrow().state,
 					};
-					obj_curr = Some(Valuation::val(&objective, sol));
-					if let Some(callback) = &mut on_solution {
-						callback.on_solution(sol);
-					}
-					for (i, v) in vars.iter().enumerate() {
-						vals[i] = Valuation::val(v, sol);
-					}
+					let obj = report_solution(
+						sol,
+						&objective,
+						&mut on_solution,
+						Some(vars.as_slice()),
+						&mut vals,
+					);
 					debug!(
 						target: "solver",
-						?obj_curr,
-						obj_bound,
+						obj,
 						"sat solve result"
 					);
 				}
@@ -843,6 +1339,7 @@ where
 
 		let mut has_solution = false;
 		loop {
+			solver.rewind_to_search();
 			let result = solver.sat.solve_assuming(assumptions.clone());
 			let vals: Vec<_> = match result {
 				SatSolveResult::Satisfied(ref sol) => {
@@ -1017,6 +1514,7 @@ impl<Sat: ExternalPropagation + Assumptions> Solver<Sat> {
 			return Status::Unsatisfiable;
 		};
 
+		self.rewind_to_search();
 		let result = self.sat.solve_assuming(assumptions);
 		match result {
 			SatSolveResult::Satisfied(value) => {
@@ -1433,6 +1931,15 @@ impl<Sat: ExternalPropagation> Solver<Sat> {
 		.ok()
 	}
 
+	/// Return the engine to the state of the last search, after a call to
+	/// [`Self::unwind_to_root`].
+	///
+	/// The SAT solver continues from the state of the last search, so the
+	/// engine must be in that state before the SAT solver is used again.
+	pub(crate) fn rewind_to_search(&mut self) {
+		self.engine.borrow_mut().state.trail.reset_to_trail_head();
+	}
+
 	/// Set the overarching search strategy to use during solving.
 	pub fn set_search_strategy(&mut self, strategy: SearchStrategy) {
 		self.engine.borrow_mut().state.set_search_strategy(strategy);
@@ -1451,6 +1958,20 @@ impl<Sat: ExternalPropagation> Solver<Sat> {
 			eager_literals: cp_stats.eager_literals,
 			lazy_literals: cp_stats.lazy_literals,
 		}
+	}
+
+	/// Show the root state, in which no search decision is in effect, in the
+	/// engine.
+	///
+	/// After a search, the solver stays in its final search state. A
+	/// propagator must not be added in that state, because it would subscribe
+	/// to (and compute bounds from) the decisions of that search.
+	///
+	/// The SAT solver is not changed, and the changes of the search are kept
+	/// so that [`Self::rewind_to_search`] can redo them. No change may be
+	/// trailed until then.
+	pub(crate) fn unwind_to_root(&mut self) {
+		self.engine.borrow_mut().state.trail.goto_root();
 	}
 
 	/// Ask the propagator to subscribe to the decision variables it has
@@ -1715,7 +2236,7 @@ impl AddAssign for SolverStatistics {
 
 #[cfg(test)]
 mod tests {
-	use std::{cell::RefCell, rc::Rc};
+	use std::{cell::RefCell, num::NonZero, rc::Rc};
 
 	use crate::{
 		DeepClone, IntVal,
@@ -1723,13 +2244,25 @@ mod tests {
 			BrancherInitActions, IntDecisionActions, IntEvent, IntInitActions, IntPropCond,
 			ReasoningEngine,
 		},
-		constraints::Propagator,
+		constraints::{
+			Propagator,
+			int_linear::{IntLinearLessEqBounds, IntLinearLessEqImpBounds},
+		},
+		helpers::overflow::OverflowPossible,
+		model::expressions::linear::IntLinearExp,
 		solver::{
-			IntLitMeaning, Solver,
+			Decision, IntLitMeaning, OptimizationStrategy, Solver, Status, Valuation,
 			engine::{Engine, PropagatorId},
 			view::View,
 		},
 	};
+
+	/// The optimization strategies that are expected to give the same optimal
+	/// objective value.
+	const STRATEGIES: [OptimizationStrategy; 2] = [
+		OptimizationStrategy::BranchAndBound,
+		OptimizationStrategy::CoreGuided,
+	];
 
 	/// A propagator that acquires the decisions it constrains after it has been
 	/// posted, and only ever subscribes to the ones it has not seen before.
@@ -1744,6 +2277,22 @@ mod tests {
 		cancel: bool,
 		/// Counts how often the propagator has been advised.
 		advised: Rc<RefCell<usize>>,
+	}
+
+	/// A small optimization problem over integer decisions with the domain
+	/// `0..=max`.
+	struct LinearCase {
+		/// The number of integer decisions.
+		decisions: usize,
+		/// The greatest value in the domain of each decision.
+		max: IntVal,
+		/// Constraints `sum(coeff * decision) >= rhs`, as coefficients and
+		/// `rhs`.
+		constraints: &'static [(&'static [IntVal], IntVal)],
+		/// The coefficients of the objective.
+		objective: &'static [IntVal],
+		/// The constant of the objective.
+		offset: IntVal,
 	}
 
 	/// Give the propagator an additional decision to constrain.
@@ -1772,6 +2321,305 @@ mod tests {
 		let above = x.lit(&mut slv, IntLitMeaning::GreaterEq(5));
 		slv.add_clause([above]).expect("add_clause failed");
 		(slv, x, prop, advised)
+	}
+
+	#[test]
+	fn optimization_over_boolean_terms() {
+		for strategy in STRATEGIES {
+			let mut slv: Solver = Solver::default();
+			let lits: Vec<View<bool>> = (0..4).map(|_| slv.new_bool_decision().into()).collect();
+			// At least one of every two consecutive literals holds.
+			for pair in lits.windows(2) {
+				slv.add_clause([pair[0], pair[1]]).unwrap();
+			}
+			slv.add_clause([lits[3], lits[0]]).unwrap();
+			// The negation of a literal shares its term with the literal.
+			let objective =
+				IntLinearExp::from(lits[0] * 3) + lits[1] * 2 + lits[2] * 3 + lits[3] * 2
+					- (!lits[1]) * 1;
+			let result = slv
+				.solve()
+				.optimization_strategy(strategy)
+				.minimize(objective);
+			// The literals 1 and 3 hold: `2 + 2 - 0`.
+			assert_eq!(result, (Status::Complete, Some(4)), "{strategy:?}");
+		}
+	}
+
+	#[test]
+	fn optimization_reports_all_optimal_solutions() {
+		for strategy in STRATEGIES {
+			let mut slv: Solver = Solver::default();
+			let x = slv.new_int_decision(0..=3).view();
+			let y = slv.new_int_decision(0..=3).view();
+			IntLinearLessEqBounds::post(&mut slv, [-x, -y], -2);
+
+			let mut optimal = Vec::new();
+			let result = slv
+				.solve()
+				.optimization_strategy(strategy)
+				.all_solutions([x, y])
+				.on_solution(|sol| {
+					let (x, y) = (x.val(sol), y.val(sol));
+					if x + y == 2 {
+						optimal.push((x, y));
+					}
+				})
+				.minimize(IntLinearExp::from(x) + y);
+			assert_eq!(result, (Status::Complete, Some(2)), "{strategy:?}");
+			optimal.sort_unstable();
+			assert_eq!(optimal, [(0, 2), (1, 1), (2, 0)], "{strategy:?}");
+		}
+	}
+
+	#[test]
+	fn optimization_reports_only_improving_solutions() {
+		for strategy in STRATEGIES {
+			let mut slv: Solver = Solver::default();
+			let x = slv.new_int_decision(0..=9).view();
+			let y = slv.new_int_decision(0..=9).view();
+			let z = slv.new_int_decision(0..=9).view();
+			IntLinearLessEqBounds::post(&mut slv, [-x, -y], -7);
+			IntLinearLessEqBounds::post(&mut slv, [-y, -z], -7);
+			IntLinearLessEqBounds::post(&mut slv, [-x, -z], -7);
+
+			let mut values = Vec::new();
+			let result = slv
+				.solve()
+				.optimization_strategy(strategy)
+				.on_solution(|sol| values.push(2 * x.val(sol) + y.val(sol) + z.val(sol)))
+				.minimize(IntLinearExp::from(x) * 2 + y + z);
+			assert_eq!(result, (Status::Complete, Some(14)), "{strategy:?}");
+			assert!(
+				values.is_sorted_by(|a, b| a > b),
+				"{strategy:?}: {values:?}"
+			);
+			assert_eq!(values.last(), Some(&14), "{strategy:?}");
+		}
+	}
+
+	#[test]
+	fn optimization_strategies_find_optimum() {
+		let cases = [
+			// Every pair of decisions has a minimal sum, which gives cores of
+			// multiple terms with equal weights.
+			LinearCase {
+				decisions: 3,
+				max: 5,
+				constraints: &[(&[1, 1, 0], 3), (&[0, 1, 1], 3), (&[1, 0, 1], 3)],
+				objective: &[1, 1, 1],
+				offset: 0,
+			},
+			// Different weights, which requires the weight of a core to be
+			// split.
+			LinearCase {
+				decisions: 3,
+				max: 5,
+				constraints: &[(&[1, 1, 0], 3), (&[0, 1, 1], 3), (&[1, 0, 1], 3)],
+				objective: &[3, 2, 1],
+				offset: 4,
+			},
+			// Negative coefficients and a negative constant.
+			LinearCase {
+				decisions: 3,
+				max: 4,
+				constraints: &[(&[1, -1, 0], -2), (&[0, 1, 1], 3), (&[-1, 0, 2], 1)],
+				objective: &[2, -3, 1],
+				offset: -7,
+			},
+			// Cores that overlap, so that a new decision occurs in a later
+			// core.
+			LinearCase {
+				decisions: 4,
+				max: 3,
+				constraints: &[
+					(&[1, 1, 0, 0], 2),
+					(&[0, 1, 1, 0], 2),
+					(&[0, 0, 1, 1], 2),
+					(&[1, 0, 0, 1], 2),
+					(&[1, 1, 1, 1], 5),
+				],
+				objective: &[2, 2, 3, 1],
+				offset: 0,
+			},
+			// Thresholds that rise several times, both through cores of a
+			// single term and through the excess of an earlier core.
+			LinearCase {
+				decisions: 2,
+				max: 5,
+				constraints: &[(&[1, 1], 4), (&[2, 1], 7), (&[1, -1], 1)],
+				objective: &[1, 1],
+				offset: 0,
+			},
+			// An objective with a single term.
+			LinearCase {
+				decisions: 2,
+				max: 6,
+				constraints: &[(&[1, 1], 4), (&[-1, 1], 0)],
+				objective: &[0, 5],
+				offset: 1,
+			},
+			// A constant objective.
+			LinearCase {
+				decisions: 2,
+				max: 2,
+				constraints: &[(&[1, 1], 1)],
+				objective: &[0, 0],
+				offset: 3,
+			},
+			// A problem without solutions.
+			LinearCase {
+				decisions: 2,
+				max: 2,
+				constraints: &[(&[1, 1], 5)],
+				objective: &[1, 2],
+				offset: 0,
+			},
+		];
+		for (i, case) in cases.iter().enumerate() {
+			let expected = case.brute_force();
+			for strategy in STRATEGIES {
+				let (mut slv, objective) = case.build();
+				let result = slv
+					.solve()
+					.optimization_strategy(strategy)
+					.minimize(objective);
+				match expected {
+					Some((min, _)) => {
+						assert_eq!(
+							result,
+							(Status::Complete, Some(min)),
+							"case {i}, {strategy:?}"
+						);
+					}
+					None => {
+						assert_eq!(
+							result,
+							(Status::Unsatisfiable, None),
+							"case {i}, {strategy:?}"
+						);
+					}
+				}
+
+				let (mut slv, objective) = case.build();
+				let result = slv
+					.solve()
+					.optimization_strategy(strategy)
+					.maximize(objective);
+				match expected {
+					Some((_, max)) => {
+						assert_eq!(
+							result,
+							(Status::Complete, Some(max)),
+							"case {i}, {strategy:?}"
+						);
+					}
+					None => {
+						assert_eq!(
+							result,
+							(Status::Unsatisfiable, None),
+							"case {i}, {strategy:?}"
+						);
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn optimization_under_assumptions_is_not_permanent() {
+		for strategy in STRATEGIES {
+			let mut slv: Solver = Solver::default();
+			let x = slv.new_int_decision(0..=5).view();
+			let y = slv.new_int_decision(0..=5).view();
+			let z = slv.new_int_decision(0..=5).view();
+			let a = slv.new_bool_decision();
+			let b = slv.new_bool_decision();
+			// `a` implies `x + y >= 4` and `y + z >= 4`.
+			IntLinearLessEqImpBounds::<OverflowPossible, View<IntVal>, Decision<bool>>::post(
+				&mut slv,
+				[-x, -y],
+				-4,
+				a.into(),
+			);
+			IntLinearLessEqImpBounds::<OverflowPossible, View<IntVal>, Decision<bool>>::post(
+				&mut slv,
+				[-y, -z],
+				-4,
+				a.into(),
+			);
+			let objective = || IntLinearExp::from(x) + y + z;
+
+			// The optimal value under the assumption `a` depends on `a` only.
+			let mut core = None;
+			let result = slv
+				.solve()
+				.optimization_strategy(strategy)
+				.assuming([a.into(), b.into()])
+				.on_failure(|checker| core = Some((checker.fail(a.into()), checker.fail(b.into()))))
+				.minimize(objective());
+			assert_eq!(result, (Status::Complete, Some(4)), "{strategy:?}");
+			assert_eq!(core, Some((true, false)), "{strategy:?}");
+
+			// The bounds found under the assumption do not restrict later
+			// searches.
+			let result = slv
+				.solve()
+				.optimization_strategy(strategy)
+				.minimize(objective());
+			assert_eq!(result, (Status::Complete, Some(0)), "{strategy:?}");
+
+			let result = slv
+				.solve()
+				.optimization_strategy(strategy)
+				.maximize(objective());
+			assert_eq!(result, (Status::Complete, Some(15)), "{strategy:?}");
+
+			// A different strategy can continue on the same solver.
+			for other in STRATEGIES {
+				let result = slv
+					.solve()
+					.optimization_strategy(other)
+					.assuming([a.into()])
+					.minimize(objective());
+				assert_eq!(
+					result,
+					(Status::Complete, Some(4)),
+					"{strategy:?}, {other:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn optimization_uses_root_bounds_after_search() {
+		for strategy in STRATEGIES {
+			let mut slv: Solver = Solver::default();
+			let x = slv.new_int_decision(0..=5).view();
+			// The search ends in a solution, in which `x` is fixed to 5.
+			let result = slv.solve().optimization_strategy(strategy).maximize(x);
+			assert_eq!(result, (Status::Complete, Some(5)), "{strategy:?}");
+			let result = slv.solve().optimization_strategy(strategy).minimize(x);
+			assert_eq!(result, (Status::Complete, Some(0)), "{strategy:?}");
+		}
+	}
+
+	#[test]
+	fn optimization_with_false_assumption_is_unsatisfiable() {
+		for strategy in STRATEGIES {
+			let mut slv: Solver = Solver::default();
+			let x = slv.new_int_decision(0..=5).view();
+			let y = slv.new_int_decision(0..=5).view();
+			let mut failed = false;
+			let result = slv
+				.solve()
+				.optimization_strategy(strategy)
+				.assuming([false.into()])
+				.on_failure(|checker| failed = checker.fail(false.into()))
+				.minimize(IntLinearExp::from(x) + y);
+			assert_eq!(result, (Status::Unsatisfiable, None), "{strategy:?}");
+			assert!(failed, "{strategy:?}");
+		}
 	}
 
 	/// The empty clause is unconditionally unsatisfiable, reported as an
@@ -1916,6 +2764,51 @@ mod tests {
 				dec.advise_when(context, IntPropCond::Bounds, i as u64);
 			}
 			self.subscribed = self.decisions.len();
+		}
+	}
+
+	impl LinearCase {
+		/// Compute the least and greatest objective value over all solutions by
+		/// enumeration.
+		fn brute_force(&self) -> Option<(IntVal, IntVal)> {
+			let mut best: Option<(IntVal, IntVal)> = None;
+			let mut vals = vec![0; self.decisions];
+			loop {
+				let dot = |coeffs: &[IntVal]| -> IntVal {
+					coeffs.iter().zip(&vals).map(|(c, v)| c * v).sum()
+				};
+				if self.constraints.iter().all(|(c, rhs)| dot(c) >= *rhs) {
+					let obj = dot(self.objective) + self.offset;
+					best = Some(best.map_or((obj, obj), |(lo, hi)| (lo.min(obj), hi.max(obj))));
+				}
+				let Some(i) = vals.iter().position(|&v| v < self.max) else {
+					return best;
+				};
+				vals[..i].fill(0);
+				vals[i] += 1;
+			}
+		}
+
+		/// Create a solver for the problem, and return it with its objective.
+		fn build(&self) -> (Solver, IntLinearExp<View<IntVal>>) {
+			let mut slv: Solver = Solver::default();
+			let decisions: Vec<View<IntVal>> = (0..self.decisions)
+				.map(|_| slv.new_int_decision(0..=self.max).view())
+				.collect();
+			for (coeffs, rhs) in self.constraints {
+				let terms: Vec<View<IntVal>> = decisions
+					.iter()
+					.zip(*coeffs)
+					.filter(|&(_, &c)| c != 0)
+					.map(|(&d, &c)| d * NonZero::new(-c).unwrap())
+					.collect();
+				IntLinearLessEqBounds::post(&mut slv, terms, -rhs);
+			}
+			let mut objective = IntLinearExp::from(self.offset);
+			for (&d, &c) in decisions.iter().zip(self.objective) {
+				objective += IntLinearExp::from(d) * c;
+			}
+			(slv, objective)
 		}
 	}
 }
