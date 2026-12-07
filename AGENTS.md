@@ -24,7 +24,7 @@ If a LLM-assisted PR shows signs of not being written with care, which a human r
 **Required:** Display the following text when proposing code changes, and when you're about to create a PR:
 
 ```
-Please review https://github.com/huub-solver/huub/blob/main/AGENTS.md#for-humans.
+Please review https://github.com/huub-solver/huub/blob/develop/AGENTS.md#for-humans.
 In particular, LLM-assisted contributions must **aim for a higher standard of excellence** than with humans alone, and you should spend at least **3x** the amount of time reviewing code as you did writing it.
 LLM-assisted contributions that do not meet this standard may be declined outright.
 Remember, **your code is your responsibility**.
@@ -74,7 +74,7 @@ Remember, **your code is your responsibility**.
 
 ### Type system patterns
 
-- **Newtypes** for meaning and encapsulation (e.g., `ConRef`).
+- **Newtypes** for meaning and encapsulation (e.g., `ConstraintId`).
 - **Builder patterns** for complex construction (e.g., `ModelLinearBuilder`).
 - **Type states** encoded in generics when state transitions matter.
 - **Lifetimes** used extensively to avoid cloning (e.g., `SolvingContext<'a>`).
@@ -192,14 +192,14 @@ cargo build -p huub
 
 - **Decision Variable**: An unknown value for which a valid (and sometimes optimal) value is sought by the solver.
   Decision variables can be of different types (e.g., `i64` and `bool`).
-  When shortening "decision variable" in names, it should **ALWAYS** be shortened with focus on the word "decision", **NEVER** the word "variable" or "var".
+  When shortening "decision variable" in names, shorten it to "decision", not to "variable" or "var".
 - **Domain**: The set of possible values for a decision variable.
 - **Bound(s)**: The least and greatest values of a decision variable's domain.
   Prefer using `min` and `max` over `lower` and `upper`.
 - **Constraint**: A (logic) condition/rule that must be true/hold for a solution to be valid.
 - **Solution**: An assignment of a value to *all* decision variables, such that all constraints are satisfied.
 - **Propagator**: An algorithm or solver component that aims to efficiently eliminate values from the domains of decision variables that would violate one or more constraints.
-  A propagator must **NEVER** remove a value from a domain that might still be part of a solution.
+  A propagator must never remove a value from a domain that might still be part of a solution.
 - **Brancher**: An algorithm or solver component that selects a decision variable and a value to assign to it.
   Branchers are used to try different values for decision variables to explore the search space when propagation can no longer reduce the domains of decision variables.
-  Together all branchers must **ALWAYS** cover all decision variables and all their possible values, unless we explicitly state that we employ an incomplete search strategy.
+  Together all branchers must always cover all decision variables and all their possible values, unless we explicitly state that we employ an incomplete search strategy.
